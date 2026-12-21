@@ -1,8 +1,18 @@
 # 사용 방법
 
+## Linux: sudo가 없을 때 run0
+
+1. 일반 사용자로 Pi TUI를 시작합니다. 세 표준 입출력이 실제 터미널이어야 합니다. 고정 `/usr/bin/run0`(systemd 262 이상)과 `/usr/bin/python3`를 사용합니다. 캐시 재사용에는 polkit 127 이상과 시스템 버스의 프로세스 FD 지원(dbus-broker 34 이상 또는 dbus-daemon 1.15.7 이상)이 필요합니다. OS의 세션 및 정책이 임시 인증을 허용해야 하며 이 확장은 정책을 바꾸지 않습니다.
+2. 모델이 `sudo_exec`에 절대 실행 파일, 인수 배열과 선택적 절대 `cwd`를 넘기면 첫 승인 화면에서 세 값을 모두 보여줍니다. 이 승인은 첫 명령뿐 아니라 이후 다른 관리자 명령에도 적용됩니다. 숫자 `2`로 승인하거나 `1`/Enter(기본 NO)/Esc로 거절합니다. 승인 후 이미 polkit 인증이 유효하면 비밀번호를 묻지 않습니다. 필요하면 polkit이 표시하는 프롬프트에 직접 입력하고 Ctrl+C로 취소할 수 있습니다. `SUDO_ASKPASS`는 run0에 적용되지 않습니다.
+3. 같은 Pi 세션에서 최대 5분 동안, polkit이 허용하는 한 후속 호출은 승인과 비밀번호 입력을 모두 생략합니다. Pi 승인 기한은 자동 연장하지 않으며, polkit이 먼저 만료되면 다음 호출에서 새로 승인받습니다. 기존 `/sudo unlock`이나 `/sudo reauth`는 필요하지 않습니다. `/sudo status`는 Pi 승인 상태를 표시하되 polkit의 남은 시간을 추정하지 않습니다. `/sudo lock`은 진행 중인 요청을 취소하고 전용 터미널을 닫습니다. 대기 중인 터미널의 `run0 -k` 무효화는 최선 시도이며 OS가 거부해도 터미널은 닫힙니다.
+
+일반 `bash` 도구는 전용 터미널이나 인증을 공유하지 않습니다. pipe로 실행한 명령의 입력은 비대화형이며, 실행 결과는 기존처럼 제한된 stdout/stderr를 반환합니다. 명령이 실패해도 자동 재실행하지 않습니다. polkit 인증이 `-v`로 성공했어도 전용 터미널에서 `-n -v` 검증이 실패하면 대상 명령을 실행하지 않습니다.
+
+## sudo 기본 백엔드
+
 ## 사전 조건
 
-`index.ts`는 `linux` 또는 `darwin`, 비-root Pi 프로세스를 확인합니다. 인증 시작 시 고정 `/usr/bin/sudo`를 우선 선택하고, 없을 때만 `/usr/bin/sudo-rs`를 선택합니다. root 소유·실행 가능·그룹/전체 쓰기 금지 및 정규 경로·상위 디렉터리 검사를 통과해야 합니다. PATH나 alias를 탐색하지 않고 안전하지 않은 기존 기본 경로에서 대체하지 않습니다. 허가 동안 백엔드를 고정·재검증하며 경로/바이너리 변경 시 잠겨 새 `/sudo unlock`을 요구합니다. 구형 sudo-rs의 askpass 제한 등은 [시스템 sudo AUTO 선택](security.md#시스템-sudo-auto-선택)을 참고하세요. 잠금 해제에는 `ctx.mode === "tui"`와 stdin/stdout/stderr 모두 실제 TTY가 필요합니다. 그 밖의 환경에서 `/sudo unlock`은 인증을 시작하지 않습니다. `status`는 현재 확장 상태를 조회합니다. Pi 상태 표시줄은 정상 잠김 상태에서 숨겨지며, `⏳ sudo · confirmation`(확인), `⏳ sudo · waiting for idle`(에이전트 대기), `⏳ sudo · authenticating · terminal/askpass`(선택한 방식으로 인증·시험 진행), 확장 허가 중 `⚡ sudo · unlocked M:SS`를 표시합니다. 이는 확장의 남은 상한이며 OS sudo 인증 캐시는 먼저 만료될 수 있습니다. 남은 30초에는 굵게 강조하며, 권한은 자동 연장되지 않습니다. OS sudo 캐시 무효화에 실패하면 `⚠ sudo · cache uncertain`이 표시되고 자세한 오류는 알림으로 확인할 수 있습니다. `/sudo status`도 확장 잠김과 OS 캐시 잔류 가능성을 함께 경고합니다. 정상적인 무효화 또는 인증 흐름 이후 경고가 해제됩니다.
+이 절은 Linux/macOS의 기존 sudo 백엔드에만 적용됩니다. 비-root Pi 프로세스만 허용합니다. 인증 시작 시 고정 `/usr/bin/sudo`를 우선 선택하고, 없을 때만 `/usr/bin/sudo-rs`를 선택합니다. root 소유·실행 가능·그룹/전체 쓰기 금지 및 정규 경로·상위 디렉터리 검사를 통과해야 합니다. PATH나 alias를 탐색하지 않고 안전하지 않은 기존 기본 경로에서 대체하지 않습니다. 허가 동안 백엔드를 고정·재검증하며 경로/바이너리 변경 시 잠겨 새 `/sudo unlock`을 요구합니다. 구형 sudo-rs의 askpass 제한 등은 [시스템 sudo AUTO 선택](security.md#시스템-sudo-auto-선택)을 참고하세요. 잠금 해제에는 `ctx.mode === "tui"`와 stdin/stdout/stderr 모두 실제 TTY가 필요합니다. 그 밖의 환경에서 `/sudo unlock`은 인증을 시작하지 않습니다. `status`는 현재 확장 상태를 조회합니다. Pi 상태 표시줄은 정상 잠김 상태에서 숨겨지며, `⏳ sudo · confirmation`(확인), `⏳ sudo · waiting for idle`(에이전트 대기), `⏳ sudo · authenticating · terminal/askpass`(선택한 방식으로 인증·시험 진행), 확장 허가 중 `⚡ sudo · unlocked M:SS`를 표시합니다. 이는 확장의 남은 상한이며 OS sudo 인증 캐시는 먼저 만료될 수 있습니다. 남은 30초에는 굵게 강조하며, 권한은 자동 연장되지 않습니다. OS sudo 캐시 무효화에 실패하면 `⚠ sudo · cache uncertain`이 표시되고 자세한 오류는 알림으로 확인할 수 있습니다. `/sudo status`도 확장 잠김과 OS 캐시 잔류 가능성을 함께 경고합니다. 정상적인 무효화 또는 인증 흐름 이후 경고가 해제됩니다.
 
 ## 사용자 명령
 

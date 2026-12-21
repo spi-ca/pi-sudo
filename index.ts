@@ -6,11 +6,13 @@ import type { TUI, TuiMainScreenRenderState } from "@earendil-works/pi-tui";
 import type {
 	ExtensionAPI,
 	ExtensionUIContext,
+	ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { trustedAskpass } from "./src/askpass.js";
 import { boundedError, boundedText, formatOutcome } from "./src/output.js";
-import { runProcess, sudoBackend, type Runner, type SudoBackend } from "./src/process.js";
-import { SudoAccess, validMinutes, type Clock, type ReauthTicket } from "./src/sudo.js";
+import { runProcess, selectBackendFamily, sudoBackend, type Outcome, type Runner, type SudoBackend } from "./src/process.js";
+import { SudoAccess, validateExec, validMinutes, type Clock, type ReauthTicket } from "./src/sudo.js";
+import { openRun0Shell, type Run0Shell } from "./src/run0-process.js";
 import { createCallRenderer, renderResult, safeText, type CallClock } from "./src/render.js";
 
 const approvalWarnings = [
@@ -27,7 +29,10 @@ async function approveUnlock(ui: ExtensionUIContext, minutes: number, mode: stri
 	const authentication = mode === "terminal" ? "Authenticate in this terminal" : `Authenticate with ${mode}`;
 	// The askpass path can be arbitrarily long. Reject, rather than let the
 	// questionnaire silently shorten a disclosure or drop a risk warning.
-	const disclosure = [prompt, authentication, ...approvalWarnings].join("\n");
+	return approveDisclosure(ui, [prompt, authentication, ...approvalWarnings].join("\n"), signal);
+}
+
+async function approveDisclosure(ui: ExtensionUIContext, disclosure: string, signal?: AbortSignal): Promise<boolean> {
 	const questions = normalizeQuestions({ questions: [{
 		id: "sudo", prompt: disclosure,
 		options: [{ value: "no", label: "NO (default)" }, { value: "yes", label: "YES" }],
@@ -165,7 +170,7 @@ function checkHost(): void {
 		throw new Error("Run Pi as a regular user, not root");
 }
 
-export default function sudoExtension(
+export function sudoExtension(
 	pi: ExtensionAPI,
 	run: Runner = runProcess,
 	hasTerminal = () =>
@@ -180,7 +185,6 @@ export default function sudoExtension(
 	resolveBackend: () => SudoBackend = sudoBackend,
 	callClock?: CallClock,
 ): void {
-	const callRenderer = createCallRenderer(callClock);
 	let ui: ExtensionUIContext | undefined;
 	let closed = false;
 	let cacheWarning = false;
@@ -469,106 +473,32 @@ export default function sudoExtension(
 		},
 	});
 
-	pi.registerTool({
-		name: "sudo_exec",
-		label: "#",
-		exposure: "model-only",
-		description:
-			"Execute one absolute executable with argv under an explicitly user-unlocked sudo window. Use sudo_exec, not ordinary bash: the grant and OS cache are separate. No shell, no password parameters. 60s timeout; a completed nonzero exit is a tool error but does not revoke the grant; cancellation, timeout and transport failure do.",
-		parameters: Type.Object({
-			executable: Type.String({
-				description: "Absolute path to executable; never a shell command",
-			}),
-			args: Type.Array(Type.String(), {
-				description: "Argument vector (not a shell string)",
-			}),
-			cwd: Type.Optional(
-				Type.String({ description: "Absolute working directory" }),
-			),
-		}),
-		renderCall: callRenderer.renderCall,
-		renderResult,
-		async execute(_id, params, signal, onUpdate, ctx) {
-			// Pi marks the TUI row started before invoking execute; its first update
-			// renders after admission, while export/print never admit a spinner.
-			if (!closed && ctx.mode === "tui" && !signal?.aborted) callRenderer.start(_id);
-			const onAbort = () => callRenderer.stop(_id);
-			signal?.addEventListener("abort", onAbort, { once: true });
-			if (signal?.aborted) onAbort();
+	const callRenderer = registerExecTool(pi, "Execute one absolute executable with argv under an explicitly user-unlocked sudo window. Use sudo_exec, not ordinary bash: the grant and OS cache are separate. No shell, no password parameters. 60s timeout; a completed nonzero exit is a tool error but does not revoke the grant; cancellation, timeout and transport failure do.",
+		async (params, ctx, signal, onOutput) => {
+			if (!closed) ui = ctx.ui;
 			try {
-				if (!closed) ui = ctx.ui;
+				ensureHost();
+			} catch (error) {
 				try {
-					ensureHost();
-				} catch (error) {
-					try {
-						await access.lock();
-					} catch {
-						cacheWarning = true;
-						updateStatus();
-						throw new Error(
-							boundedError(
-								`sudo -k cleanup failed; credential cache may remain valid; original: ${String(error)}`,
-							),
-						);
-					}
-					throw new Error(boundedError(error));
-				}
-				if (!touched)
-					throw new Error("sudo locked; user must run /sudo unlock in TUI");
-				let result;
-				let lastDisplayOutput: string | undefined;
-				try {
-					onUpdate?.({
-						content: [{ type: "text", text: "Checking access and running command…" }],
-						details: undefined,
-					});
-					result = await access.exec(
-						params.executable,
-						params.args,
-						params.cwd ?? ctx.cwd,
-						signal,
-						onUpdate ? ({ stdout, stderr, truncated, displayOutput, displayTruncated }) => {
-							lastDisplayOutput = displayOutput;
-							const output = displayOutput ?? [stdout, stderr].filter(Boolean).join("\n");
-							const bounded = boundedText([output]);
-							onUpdate({
-								content: [{ type: "text", text: bounded.text }],
-								details: { streaming: true, truncated: truncated || bounded.truncated, displayOutput, displayTruncated },
-							});
-						} : undefined,
-					);
-				} catch (error) {
-					if (cleanupFailed(error)) cacheWarning = true;
+					await access.lock();
+				} catch {
+					cacheWarning = true;
 					updateStatus();
-					// Spawn/transport failures have no Outcome or Pi details. Preserve
-					// the last streamed ordered tail after the error diagnostic.
-					const message = lastDisplayOutput
-						? `${String(error)}\n${lastDisplayOutput}`
-						: error;
-					throw new Error(boundedError(message));
+					throw new Error(
+						boundedError(
+							`sudo -k cleanup failed; credential cache may remain valid; original: ${String(error)}`,
+						),
+					);
 				}
-				if (result.cleanupWarning) cacheWarning = true;
-				updateStatus();
-				const isError = result.code !== 0 || result.cancelled || result.timedOut;
-				const { text, truncated } = formatOutcome(result);
-				return {
-					...(isError ? { isError: true } : {}),
-					content: [{ type: "text", text }],
-					details: {
-						code: result.code,
-						cancelled: result.cancelled,
-						timedOut: result.timedOut,
-						truncated,
-						displayOutput: result.displayOutput,
-						displayTruncated: result.displayTruncated,
-					},
-				};
-			} finally {
-				signal?.removeEventListener("abort", onAbort);
-				callRenderer.stop(_id);
+				throw new Error(boundedError(error));
 			}
-		},
-	});
+			if (!touched)
+				throw new Error("sudo locked; user must run /sudo unlock in TUI");
+			return access.exec(params.executable, params.args, params.cwd ?? ctx.cwd, signal, onOutput);
+		}, (error) => {
+			if (cleanupFailed(error)) cacheWarning = true;
+			updateStatus();
+		}, callClock);
 
 	// Pi 0.87.1 emits shutdown for session replacement and reload as well as exit.
 	// No grant is persisted or carried into a replacement extension runtime.
@@ -595,4 +525,301 @@ export default function sudoExtension(
 		ctx.ui.setStatus("pi-sudo", undefined);
 		ui = undefined;
 	});
+}
+
+
+function registerExecTool(
+	pi: ExtensionAPI,
+	description: string,
+	execute: (params: { executable: string; args: string[]; cwd?: string }, ctx: ExtensionToolContext,
+		signal?: AbortSignal, onOutput?: Parameters<Runner>[0]["onOutput"]) => Promise<Outcome>,
+	reportError: (error: unknown) => void = () => {},
+	callClock?: CallClock,
+) {
+	const callRenderer = createCallRenderer(callClock);
+	pi.registerTool({
+		name: "sudo_exec",
+		label: "#",
+		exposure: "model-only",
+		description,
+		parameters: Type.Object({
+			executable: Type.String({
+				description: "Absolute path to executable; never a shell command",
+			}),
+			args: Type.Array(Type.String(), {
+				description: "Argument vector (not a shell string)",
+			}),
+			cwd: Type.Optional(
+				Type.String({ description: "Absolute working directory" }),
+			),
+		}),
+		renderCall: callRenderer.renderCall,
+		renderResult,
+		async execute(_id, params, signal, onUpdate, ctx) {
+			// Pi marks the TUI row started before invoking execute; its first update
+			// renders after admission, while export/print never admit a spinner.
+			if (ctx.mode === "tui" && !signal?.aborted) callRenderer.start(_id);
+			const onAbort = () => callRenderer.stop(_id);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			if (signal?.aborted) onAbort();
+			try {
+				let result;
+				let lastDisplayOutput: string | undefined;
+				try {
+					onUpdate?.({
+						content: [{ type: "text", text: "Checking access and running command…" }],
+						details: undefined,
+					});
+					result = await execute(params, ctx, signal,
+						onUpdate ? ({ stdout, stderr, truncated, displayOutput, displayTruncated }) => {
+							lastDisplayOutput = displayOutput;
+							const output = displayOutput ?? [stdout, stderr].filter(Boolean).join("\n");
+							const bounded = boundedText([output]);
+							onUpdate({
+								content: [{ type: "text", text: bounded.text }],
+								details: { streaming: true, truncated: truncated || bounded.truncated, displayOutput, displayTruncated },
+							});
+						} : undefined,
+					);
+				} catch (error) {
+					reportError(error);
+					// Spawn/transport failures have no Outcome or Pi details. Preserve
+					// the last streamed ordered tail after the error diagnostic.
+					const message = lastDisplayOutput
+						? `${String(error)}\n${lastDisplayOutput}`
+						: error;
+					throw new Error(boundedError(message));
+				}
+				if (result.cleanupWarning) reportError(result.cleanupWarning);
+				const isError = result.code !== 0 || result.cancelled || result.timedOut;
+				const { text, truncated } = formatOutcome(result);
+				return {
+					...(isError ? { isError: true } : {}),
+					content: [{ type: "text", text }],
+					details: {
+						code: result.code,
+						cancelled: result.cancelled,
+						timedOut: result.timedOut,
+						truncated,
+						displayOutput: result.displayOutput,
+						displayTruncated: result.displayTruncated,
+					},
+				};
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+				callRenderer.stop(_id);
+			}
+		},
+	});
+
+	return callRenderer;
+}
+
+async function authenticateOnTerminal(ctx: ExtensionToolContext, authenticate: () => Promise<Outcome>, cancel: () => void): Promise<Outcome> {
+	const result = await ctx.ui.custom<{ outcome: Outcome } | { error: unknown }>((tui, _theme, _keys, done) => {
+		void (async () => {
+			let stopped = false;
+			let previousRaw: boolean | undefined;
+			try {
+				checkTerminalAuthHandoff(tui);
+				process.on("SIGINT", cancel);
+				stopped = true;
+				terminalAuthHandoff(tui);
+				if (process.stdin.isTTY) {
+					previousRaw = Boolean(process.stdin.isRaw);
+					process.stdin.setRawMode(true);
+				}
+				const outcome = await authenticate();
+				return { outcome };
+			} catch (error) {
+				return { error };
+			} finally {
+				process.removeListener("SIGINT", cancel);
+				try {
+					if (previousRaw !== undefined) process.stdin.setRawMode(previousRaw);
+				} finally {
+					if (stopped) resumeTerminalAuth(tui);
+				}
+			}
+		})().then(done, error => done({ error }));
+		return { render: () => [], invalidate: () => {} };
+	});
+	if ("error" in result) throw result.error;
+	return result.outcome;
+}
+
+function discloseArgv(value: string | string[]): string {
+	return JSON.stringify(value).replace(/[\p{Cc}\p{Cf}\p{White_Space}]/gu, (char) =>
+		Array.from({ length: char.length }, (_, i) => `\\u${char.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
+}
+
+export function run0Extension(
+	pi: ExtensionAPI,
+	openShell = openRun0Shell,
+	hasTerminal = () => Boolean(process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY),
+	ensureHost = checkHost,
+	authenticate = authenticateOnTerminal,
+): void {
+	let shell: Run0Shell | undefined;
+	// -n -v also succeeds under unconditional polkit policy. Keep an independent,
+	// fixed upper bound so a policy grant cannot turn into indefinite Pi consent.
+	const consentMs = 5 * 60_000;
+	let consent: { monotonic: number; wall: number } | undefined;
+	const hasConsent = () => Boolean(consent && performance.now() < consent.monotonic && Date.now() < consent.wall);
+	let pending: { abort: AbortController; settled: Promise<void> } | undefined;
+	let closing: Promise<void> | undefined;
+	let closed = false;
+	let poisoned = false;
+
+	async function dispose(): Promise<void> {
+		const previous = shell;
+		consent = undefined;
+		shell = undefined;
+		try { await previous?.close(); }
+		catch (error) { poisoned = true; throw error; }
+	}
+
+	function lock(revoke: boolean): Promise<void> {
+		if (closing) return closing;
+		consent = undefined;
+		const attempt = pending;
+		attempt?.abort.abort();
+		const task = (async () => {
+			await attempt?.settled;
+			try {
+				if (revoke && !attempt && shell) {
+					const result = await shell.run({ executable: "/usr/bin/run0", args: ["-k"], timeoutMs: 5000 });
+					if (result.code !== 0 || result.cancelled || result.timedOut)
+						throw new Error("run0 -k did not revoke the polkit entry");
+				}
+			} finally {
+				await dispose();
+			}
+		})();
+		closing = task;
+		void task.finally(() => { if (closing === task) closing = undefined; }).catch(() => {});
+		return task;
+	}
+
+	pi.registerCommand("sudo", {
+		description: "run0 approval and authentication status, lock, or help",
+		async handler(raw, ctx) {
+			const action = raw.trim();
+			if (action === "lock") {
+				try {
+					await lock(true);
+					ctx.ui.notify("run0 · Locked. The next administrator request requires approval.", "info");
+				} catch (error) {
+					ctx.ui.notify(boundedError(`run0 · Lock cleanup: ${String(error)}`), "warning");
+				}
+			} else if (action === "status") {
+				ctx.ui.notify(poisoned ? "run0 · Unavailable until Pi restarts" : pending ? "run0 · Request in progress" :
+					hasConsent() ? "run0 · Session approved; polkit is checked before each command" : "run0 · Locked", "info");
+			} else {
+				ctx.ui.notify("run0 · Approve once for sudo_exec (up to 5 minutes, only while polkit authorizes). No pre-unlock needed. /sudo lock revokes approval; /sudo status shows its state.", "info");
+			}
+		},
+	});
+
+	const renderer = registerExecTool(pi,
+		"Execute one absolute executable with argv via run0 under a user-approved Pi session window (up to 5 minutes, subject to polkit). No shell or password parameters. 60s execution timeout.",
+		async (params, ctx, signal, onOutput) => {
+			if (closed || closing || pending || poisoned || signal?.aborted)
+				throw new Error("run0 is busy, cancelled or unavailable");
+			ensureHost();
+			if (ctx.mode !== "tui" || !ctx.hasUI || !hasTerminal())
+				throw new Error("run0 requires Pi TUI and real terminal input/output");
+			const { executable } = params;
+			const args = [...params.args];
+			const cwd = params.cwd ?? ctx.cwd;
+			validateExec(executable, args, cwd);
+			const abort = new AbortController();
+			const onAbort = () => abort.abort();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			let settle!: () => void;
+			pending = { abort, settled: new Promise<void>(resolve => { settle = resolve; }) };
+			let accessedShell = false;
+			const checkCancellation = () => {
+				if (abort.signal.aborted || signal?.aborted || closed) throw new Error("run0 request cancelled");
+			};
+			const phase = (text?: string) => ctx.ui.setStatus("pi-sudo", text && ctx.ui.theme.fg("warning", `⏳ run0 · ${text}`));
+			const invoke = (session: Run0Shell, args: string[], timeoutMs: number, options: Partial<Parameters<Runner>[0]> = {}) =>
+				session.run({ ...options, executable: "/usr/bin/run0", args, timeoutMs, signal: abort.signal });
+			const checkAuth = async (session: Run0Shell) => {
+				phase("checking authentication");
+				const probe = await invoke(session, ["-n", "-v"], 5000);
+				checkCancellation();
+				if (probe.cancelled || probe.timedOut || probe.code === null)
+					throw new Error("run0 authentication check interrupted");
+				return probe.code === 0;
+			};
+			try {
+				let session = hasConsent() ? shell : undefined;
+				if (session) {
+					accessedShell = true;
+					if (!await checkAuth(session) || !hasConsent()) session = undefined;
+				}
+				if (!session) {
+					if (shell) await dispose();
+					checkCancellation();
+					phase("approval");
+					const approved = await approveDisclosure(ctx.ui, [
+						"Allow administrator commands via run0 for up to 5 minutes?",
+						"The model can run other admin commands without asking again.",
+						`First executable: ${discloseArgv(executable)}`,
+						`Arguments: ${discloseArgv(args)}`,
+						`Working directory: ${discloseArgv(cwd)}`,
+						"Ordinary bash is not elevated. Use /sudo lock to revoke approval.",
+					].join("\n"), abort.signal);
+					checkCancellation();
+					if (!approved) throw new Error("run0 session approval declined");
+					const deadline = { monotonic: performance.now() + consentMs, wall: Date.now() + consentMs };
+					accessedShell = true;
+					const fresh = shell = openShell();
+					if (!await checkAuth(fresh)) {
+						phase("authentication");
+						const auth = await authenticate(ctx, () => {
+							checkCancellation();
+							return invoke(fresh, ["-v"], 120_000, { interactive: true });
+						}, onAbort);
+						checkCancellation();
+						if (auth.code !== 0 || auth.cancelled || auth.timedOut)
+							throw new Error("run0 authentication cancelled or failed; command not run");
+						if (!await checkAuth(fresh))
+							throw new Error("polkit did not retain authentication for this run0 terminal; command not run");
+					}
+					checkCancellation();
+					consent = deadline;
+					session = fresh;
+				}
+				phase();
+				checkCancellation();
+				if (!hasConsent()) throw new Error("run0 session approval expired; request again");
+				const result = await invoke(session, ["-n", "--pipe", "--", executable, ...args], 60_000,
+					{ cwd, onOutput, captureDisplay: true });
+				if (result.cancelled || result.timedOut || result.code === null || abort.signal.aborted) await dispose();
+				return result;
+			} catch (error) {
+				if (accessedShell) await dispose();
+				throw error;
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+				pending = undefined;
+				settle();
+				if (!closed) phase();
+			}
+		});
+
+	pi.on("session_shutdown", async (_event, ctx) => {
+		closed = true;
+		renderer.stopAll();
+		ctx.ui.setStatus("pi-sudo", undefined);
+		try { await lock(false); }
+		catch (error) { ctx.ui.notify(boundedError(error), "warning"); }
+	});
+}
+
+export default function extension(pi: ExtensionAPI): void {
+	if (selectBackendFamily() === "run0") run0Extension(pi);
+	else sudoExtension(pi);
 }

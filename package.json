@@ -1,12 +1,12 @@
 {
 	"name": "pi-sudo",
-	"version": "2026.1212.1",
+	"version": "2026.1221.1",
 	"private": true,
 	"type": "module",
 	"engines": {
 		"bun": ">=1.4.2"
 	},
-	"description": "Explicit, temporary sudo access for interactive Pi sessions",
+	"description": "Explicit, temporary administrator access via sudo or run0 for Pi",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/spi-ca/pi-sudo.git"

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Stats } from "node:fs";
-import { sudoBackend, type BackendFiles, type Invocation, type Outcome } from "../src/process.js";
+import { selectBackendFamily, sudoBackend, type BackendFiles, type Invocation, type Outcome } from "../src/process.js";
 import { SudoAccess } from "../src/sudo.js";
 
 const classic = "/usr/bin/sudo", rust = "/usr/bin/sudo-rs";
@@ -30,6 +30,21 @@ function accessFixture(f = files(), run = (_call: Invocation): Promise<Outcome> 
 	const access = new SudoAccess(async call => { calls.push(call); return run(call); }, () => sudoBackend(f.fs));
 	return { ...f, access, calls };
 }
+
+test("run0 is selected only on Linux and only if both sudo paths are absent", () => {
+	const f = files();
+	expect(selectBackendFamily("linux", f.fs)).toBe("sudo");
+	expect(f.reads).toEqual([classic]);
+	f.entries.delete(classic);
+	expect(selectBackendFamily("linux", f.fs)).toBe("sudo");
+	f.entries.delete(rust);
+	expect(selectBackendFamily("linux", f.fs)).toBe("run0");
+	expect(selectBackendFamily("darwin", f.fs)).toBe("sudo");
+	f.entries.set(classic, { type: "link", uid: 0 });
+	f.links.set(classic, "/missing/target");
+	expect(selectBackendFamily("linux", f.fs)).toBe("sudo");
+	expect(selectBackendFamily("linux", { lstat: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); } })).toBe("sudo");
+});
 
 test("AUTO prefers fixed system sudo even when its provider is Rust; only absence selects sudo-rs", () => {
 	const f = files();
