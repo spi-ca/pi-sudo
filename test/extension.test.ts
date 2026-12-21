@@ -96,7 +96,7 @@ function fixture(
 			return () => {};
 		},
 	} as unknown as ExtensionAPI;
-	if (options.run0) run0Extension(pi, options.run0, () => options.tty ?? true, options.host ?? (() => {}));
+	if (options.run0) run0Extension(pi, options.run0, () => options.tty ?? true, options.host ?? (() => {}), undefined, options.clock);
 	else extension(
 		pi,
 		async (invocation) => {
@@ -2172,4 +2172,36 @@ test("run0 explicit unlock rejects invalid durations and is revoked by lock whil
 	await f.command("status");
 	expect(f.messages.at(-1)).toBe("run0 · Locked");
 	await f.shutdown();
+});
+
+
+test("run0 shares the sudo status countdown, and clears it on lock, expiry and shutdown", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	const f = fixture({ run0: fake.open, clock: time.scheduler, approvalKeys: ["2"] });
+	await f.command("unlock 60");
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 60:00");
+	expect(time.count()).toBe(1);
+	time.advance(1000);
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 59:59");
+	await f.command("lock");
+	expect(f.statuses.at(-1)?.text).toBe("");
+	expect(time.count()).toBe(0);
+
+	await f.command("unlock 1");
+	time.advance(30_000);
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 0:30");
+	expect(f.boldLabels.at(-1)).toBe("⚡ run0 · unlocked 0:30");
+	time.advance(30_000);
+	expect(f.statuses.at(-1)?.text).toBe("");
+	expect(time.count()).toBe(0);
+	await f.command("lock"); // Await the same in-flight expiry cleanup.
+	expect(fake.closes).toBe(2);
+
+	await f.exec();
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 5:00");
+	await f.shutdown();
+	expect(f.statuses.at(-1)?.text).toBe("");
+	expect(time.count()).toBe(0);
+	expect(fake.closes).toBe(3);
 });

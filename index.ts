@@ -11,7 +11,7 @@ import type {
 import { trustedAskpass } from "./src/askpass.js";
 import { boundedError, boundedText, formatOutcome } from "./src/output.js";
 import { runProcess, selectBackendFamily, sudoBackend, type Outcome, type Runner, type SudoBackend } from "./src/process.js";
-import { SudoAccess, validateExec, validMinutes, type Clock, type ReauthTicket } from "./src/sudo.js";
+import { approvalClock, approvalDeadline, approvalRemainingMs, SudoAccess, validateExec, validMinutes, type ApprovalDeadline, type Clock, type ReauthTicket } from "./src/sudo.js";
 import { openRun0Shell, type Run0Shell } from "./src/run0-process.js";
 import { createCallRenderer, renderResult, safeText, type CallClock } from "./src/render.js";
 
@@ -170,6 +170,32 @@ function checkHost(): void {
 		throw new Error("Run Pi as a regular user, not root");
 }
 
+type StatusTimer = Pick<Clock, "setTimeout" | "clearTimeout">;
+
+function createUnlockStatus(backend: "sudo" | "run0", timer: StatusTimer, refresh: () => void) {
+	let tick: ReturnType<typeof setTimeout> | undefined;
+	const stop = () => {
+		if (tick) timer.clearTimeout(tick);
+		tick = undefined;
+	};
+	return {
+		stop,
+		show(ui: ExtensionUIContext, ms: number, phase?: string, cacheWarning?: boolean) {
+			stop();
+			let label: string | undefined;
+			if (ms > 0) {
+				const seconds = Math.ceil(ms / 1000);
+				label = `⚡ ${backend} · unlocked ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+				if (ms <= 30_000) label = ui.theme.bold(label);
+				tick = timer.setTimeout(refresh, Math.min(1000, ms));
+				tick.unref?.();
+			} else if (cacheWarning) label = `⚠ ${backend} · cache uncertain`;
+			else if (phase) label = `⏳ ${backend} · ${phase}`;
+			ui.setStatus("pi-sudo", label ? ui.theme.fg(ms <= 0 && cacheWarning ? "error" : "warning", label) : undefined);
+		},
+	};
+}
+
 export function sudoExtension(
 	pi: ExtensionAPI,
 	run: Runner = runProcess,
@@ -180,7 +206,7 @@ export function sudoExtension(
 	ensureHost = checkHost,
 	askpassEnvironment = () => process.env.SUDO_ASKPASS,
 	resolveAskpass = trustedAskpass,
-	statusTimer: Pick<Clock, "setTimeout" | "clearTimeout"> = globalThis,
+	statusTimer: StatusTimer = globalThis,
 	accessClock?: Clock,
 	resolveBackend: () => SudoBackend = sudoBackend,
 	callClock?: CallClock,
@@ -188,42 +214,17 @@ export function sudoExtension(
 	let ui: ExtensionUIContext | undefined;
 	let closed = false;
 	let cacheWarning = false;
-	let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-	const stopRefresh = () => {
-		if (refreshTimer) statusTimer.clearTimeout(refreshTimer);
-		refreshTimer = undefined;
-	};
+	const unlockStatus = createUnlockStatus("sudo", statusTimer, updateStatus);
 	const cleanupFailed = (error: unknown) =>
 		String(error).includes("sudo -k cleanup failed; credential cache may remain valid") ||
 		String(error).includes("sudo -k failed; credential cache may remain valid") ||
 		String(error).includes("Sudo backend unavailable or changed; credential cache may remain valid");
 	function updateStatus(): void {
-		stopRefresh();
 		if (closed || !ui) return;
 		// remainingMs may synchronously revoke an expired grant and call back here.
 		const remaining = access.remainingMs();
 		if (closed || !ui) return;
-		let label: string | undefined;
-		let color: "warning" | "error" = "warning";
-		if (remaining > 0) {
-			const seconds = Math.ceil(remaining / 1000);
-			label = `⚡ sudo · unlocked ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-			color = "warning";
-			refreshTimer = statusTimer.setTimeout(updateStatus, Math.min(1000, remaining));
-			refreshTimer.unref?.();
-		} else if (cacheWarning) {
-			label = "⚠ sudo · cache uncertain";
-			color = "error";
-		} else if (pending && pending.epoch === authorizationEpoch) {
-			label = `⏳ sudo · ${pending.phase}`;
-			color = "warning";
-		}
-		if (label === undefined) {
-			ui.setStatus("pi-sudo", undefined);
-			return;
-		}
-		const displayLabel = remaining > 0 && remaining <= 30_000 ? ui.theme.bold(label) : label;
-		ui.setStatus("pi-sudo", ui.theme.fg(color, displayLabel));
+		unlockStatus.show(ui, remaining, pending?.epoch === authorizationEpoch ? pending.phase : undefined, cacheWarning);
 	}
 	let pending: { epoch: number; abort: AbortController; phase: string } | undefined;
 	// Cleanup ownership, not authorization: only SudoAccess can admit an execution.
@@ -508,7 +509,7 @@ export function sudoExtension(
 		closed = true;
 		callRenderer.stopAll();
 		ctx.ui.setStatus("pi-sudo", undefined);
-		stopRefresh();
+		unlockStatus.stop();
 		ui = undefined;
 		if (touched) {
 			try {
@@ -659,22 +660,36 @@ export function run0Extension(
 	hasTerminal = () => Boolean(process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY),
 	ensureHost = checkHost,
 	authenticate = authenticateOnTerminal,
+	time: Clock = approvalClock,
 ): void {
 	let shell: Run0Shell | undefined;
 	const defaultMinutes = 5;
-	type Consent = { monotonic: number; wall: number; explicit: boolean };
+	type Consent = ApprovalDeadline & { explicit: boolean };
 	let consent: Consent | undefined;
-	const remaining = (window = consent) => window
-		? Math.max(0, Math.min(window.monotonic - performance.now(), window.wall - Date.now())) : 0;
+	const remaining = (window = consent) => approvalRemainingMs(time, window);
 	let pending: { abort: AbortController; settled: Promise<void> } | undefined;
 	let closing: Promise<void> | undefined;
 	let closed = false;
 	let poisoned = false;
 
+	let ui: ExtensionUIContext | undefined;
+	let phaseLabel: string | undefined;
+	const unlockStatus = createUnlockStatus("run0", time, updateStatus);
+	function updateStatus() {
+		if (closed || !ui) return;
+		const left = remaining();
+		if (consent && !left) {
+			void lock(false).catch(error => ui?.notify(boundedError(error), "warning"));
+			return;
+		}
+		unlockStatus.show(ui, left, phaseLabel);
+	}
+
 	async function dispose(): Promise<void> {
 		const previous = shell;
 		consent = undefined;
 		shell = undefined;
+		updateStatus();
 		try { await previous?.close(); }
 		catch (error) { poisoned = true; throw error; }
 	}
@@ -682,6 +697,9 @@ export function run0Extension(
 	function lock(revoke: boolean): Promise<void> {
 		if (closing) return closing;
 		consent = undefined;
+		phaseLabel = undefined;
+		unlockStatus.stop();
+		updateStatus();
 		const attempt = pending;
 		attempt?.abort.abort();
 		const task = (async () => {
@@ -721,7 +739,11 @@ export function run0Extension(
 		const checkCancellation = () => {
 			if (abort.signal.aborted || signal?.aborted || closed) throw new Error("run0 request cancelled");
 		};
-		const phase = (text?: string) => ctx.ui.setStatus("pi-sudo", text && ctx.ui.theme.fg("warning", `⏳ run0 · ${text}`));
+		ui = ctx.ui;
+		const phase = (text?: string) => {
+			phaseLabel = text;
+			updateStatus();
+		};
 		const invoke = (session: Run0Shell, args: string[], timeoutMs: number, options: Partial<Parameters<Runner>[0]> = {}) =>
 			session.run({ ...options, executable: "/usr/bin/run0", args, timeoutMs, signal: abort.signal });
 		const checkAuth = async (session: Run0Shell) => {
@@ -757,8 +779,7 @@ export function run0Extension(
 			].join("\n"), abort.signal);
 			checkCancellation();
 			if (!accepted) throw new Error("run0 session approval declined");
-			const ms = minutes * 60_000;
-			return { monotonic: performance.now() + ms, wall: Date.now() + ms, explicit };
+			return { ...approvalDeadline(time, minutes), explicit };
 		};
 		const openApproved = async (window: Consent) => {
 			checkCancellation();
@@ -768,6 +789,7 @@ export function run0Extension(
 			checkCancellation();
 			if (!remaining(window)) throw new Error("run0 session approval expired; request again");
 			consent = window;
+			updateStatus();
 			return session;
 		};
 		return {
@@ -865,10 +887,12 @@ export function run0Extension(
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		closed = true;
+		unlockStatus.stop();
 		renderer.stopAll();
 		ctx.ui.setStatus("pi-sudo", undefined);
 		try { await lock(false); }
 		catch (error) { ctx.ui.notify(boundedError(error), "warning"); }
+		ui = undefined;
 	});
 }
 
