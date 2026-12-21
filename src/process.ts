@@ -48,6 +48,20 @@ export type BackendFiles = {
 	stat(path: string): Stats;
 };
 const backendFiles: BackendFiles = { lstat: lstatSync, realpath: realpathSync, stat: statSync };
+const sudoPaths = ["/usr/bin/sudo", "/usr/bin/sudo-rs"] as const;
+
+/** Pin the backend family for this Pi runtime; only missing entries allow run0. */
+export function selectBackendFamily(platform = process.platform, fs: Pick<BackendFiles, "lstat"> = backendFiles): "sudo" | "run0" {
+	if (platform !== "linux") return "sudo";
+	for (const path of sudoPaths) {
+		try { fs.lstat(path); return "sudo"; }
+		catch (error) {
+			// Let sudoBackend produce the trust/access error on actual use.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "sudo";
+		}
+	}
+	return "run0";
+}
 
 function fileIdentity(stat: Stats): unknown[] {
 	return [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs];
@@ -55,13 +69,13 @@ function fileIdentity(stat: Stats): unknown[] {
 
 /** Absence alone permits fallback. A dangling link or unsafe default fails closed. */
 export function sudoBackend(fs: BackendFiles = backendFiles): SudoBackend {
-	let selectedPath = "/usr/bin/sudo";
+	let selectedPath: string = sudoPaths[0];
 	let selected: Stats;
 	try {
 		selected = fs.lstat(selectedPath);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		selectedPath = "/usr/bin/sudo-rs";
+		selectedPath = sudoPaths[1];
 		selected = fs.lstat(selectedPath);
 	}
 	try {
@@ -145,6 +159,96 @@ function prefixText(bytes: Buffer | undefined, length: number, clipped: boolean)
 	return clipped ? text : text + decoder.end();
 }
 
+export function createOutputCapture(invocation: Pick<Invocation, "captureDisplay" | "onOutput">) {
+	let stopped = false;
+	// Allocate only on first data; avoid copying the retained prefix per chunk.
+	let stdout: Buffer | undefined;
+	let stderr: Buffer | undefined;
+	let stdoutLength = 0;
+	let stderrLength = 0;
+	let stdoutClipped = false;
+	let stderrClipped = false;
+	let truncated = false;
+	const tail = invocation.captureDisplay ? new DisplayTail() : undefined;
+	const stdoutDecoder = tail ? new StringDecoder("utf8") : undefined;
+	const stderrDecoder = tail ? new StringDecoder("utf8") : undefined;
+	let updateTimer: ReturnType<typeof setTimeout> | undefined;
+	const scheduleUpdate = () => {
+		if (stopped || !invocation.onOutput || updateTimer) return;
+		updateTimer = setTimeout(() => {
+			updateTimer = undefined;
+			if (stopped) return;
+			try {
+				const display = tail?.snapshot();
+				invocation.onOutput?.({
+					stdout: prefixText(stdout, stdoutLength, stdoutClipped),
+					stderr: prefixText(stderr, stderrLength, stderrClipped),
+					truncated,
+					displayOutput: display?.text,
+					displayTruncated: display?.truncated,
+				});
+			} catch {
+				// UI updates must not change execution or revocation.
+			}
+		}, UPDATE_INTERVAL_MS);
+		updateTimer.unref?.();
+	};
+	const writeStdout = (chunk: Buffer) => {
+		if (stopped) return;
+		const length = Math.min(chunk.length, OUTPUT_LIMIT - stdoutLength);
+		if (length) {
+			stdout ??= Buffer.allocUnsafe(OUTPUT_LIMIT);
+			chunk.copy(stdout, stdoutLength, 0, length);
+			stdoutLength += length;
+		}
+		if (length < chunk.length) {
+			stdoutClipped = true;
+			truncated = true;
+		}
+		const text = stdoutDecoder?.write(chunk);
+		if (text) tail?.append(Buffer.from(text));
+		if (length || tail) scheduleUpdate();
+	};
+	const writeStderr = (chunk: Buffer) => {
+		if (stopped) return;
+		const length = Math.min(chunk.length, OUTPUT_LIMIT - stderrLength);
+		if (length) {
+			stderr ??= Buffer.allocUnsafe(OUTPUT_LIMIT);
+			chunk.copy(stderr, stderrLength, 0, length);
+			stderrLength += length;
+		}
+		if (length < chunk.length) {
+			stderrClipped = true;
+			truncated = true;
+		}
+		const text = stderrDecoder?.write(chunk);
+		if (text) tail?.append(Buffer.from(text));
+		if (length || tail) scheduleUpdate();
+	};
+	return {
+		writeStdout, writeStderr,
+		stop() {
+			stopped = true;
+			if (updateTimer) clearTimeout(updateTimer);
+			updateTimer = undefined;
+		},
+		result() {
+			const stdoutEnd = stdoutDecoder?.end();
+			if (stdoutEnd) tail?.append(Buffer.from(stdoutEnd));
+			const stderrEnd = stderrDecoder?.end();
+			if (stderrEnd) tail?.append(Buffer.from(stderrEnd));
+			const display = tail?.snapshot();
+			return {
+				stdout: prefixText(stdout, stdoutLength, stdoutClipped),
+				stderr: prefixText(stderr, stderrLength, stderrClipped),
+				truncated,
+				displayOutput: display?.text,
+				displayTruncated: display?.truncated,
+			};
+		},
+	};
+}
+
 export const runProcess: Runner = (invocation) =>
 	new Promise((resolve, reject) => {
 		if (invocation.signal?.aborted) {
@@ -168,18 +272,7 @@ export const runProcess: Runner = (invocation) =>
 					? "inherit"
 					: ["ignore", "pipe", "pipe"],
 		});
-		// Allocate only on first data; avoid copying the retained prefix per chunk.
-		let stdout: Buffer | undefined;
-		let stderr: Buffer | undefined;
-		let stdoutLength = 0;
-		let stderrLength = 0;
-		let stdoutClipped = false;
-		let stderrClipped = false;
-		let truncated = false;
-		const tail = invocation.captureDisplay ? new DisplayTail() : undefined;
-		const stdoutDecoder = tail ? new StringDecoder("utf8") : undefined;
-		const stderrDecoder = tail ? new StringDecoder("utf8") : undefined;
-		let updateTimer: ReturnType<typeof setTimeout> | undefined;
+		const output = createOutputCapture(invocation);
 		let cancelled = false;
 		let timedOut = false;
 		// Promise settlement, direct-child exit, and pipe closure are different events.
@@ -188,84 +281,25 @@ export const runProcess: Runner = (invocation) =>
 		let exitCode: number | null = null;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		let settleTimer: ReturnType<typeof setTimeout> | undefined;
-		const scheduleUpdate = () => {
-			if (settled || cancelled || !invocation.onOutput || updateTimer) return;
-			updateTimer = setTimeout(() => {
-				updateTimer = undefined;
-				if (settled || cancelled) return;
-				try {
-					const display = tail?.snapshot();
-					invocation.onOutput?.({
-						stdout: prefixText(stdout, stdoutLength, stdoutClipped),
-						stderr: prefixText(stderr, stderrLength, stderrClipped),
-						truncated,
-						displayOutput: display?.text,
-						displayTruncated: display?.truncated,
-					});
-				} catch {
-					// UI updates must not change execution or revocation.
-				}
-			}, UPDATE_INTERVAL_MS);
-			updateTimer.unref?.();
-		};
-		child.stdout?.on("data", (chunk: Buffer) => {
-			if (settled) return;
-			const length = Math.min(chunk.length, OUTPUT_LIMIT - stdoutLength);
-			if (length) {
-				stdout ??= Buffer.allocUnsafe(OUTPUT_LIMIT);
-				chunk.copy(stdout, stdoutLength, 0, length);
-				stdoutLength += length;
-			}
-			if (length < chunk.length) {
-				stdoutClipped = true;
-				truncated = true;
-			}
-			const text = stdoutDecoder?.write(chunk);
-			if (text) tail?.append(Buffer.from(text));
-			if (length || tail) scheduleUpdate();
-		});
-		child.stderr?.on("data", (chunk: Buffer) => {
-			if (settled) return;
-			const length = Math.min(chunk.length, OUTPUT_LIMIT - stderrLength);
-			if (length) {
-				stderr ??= Buffer.allocUnsafe(OUTPUT_LIMIT);
-				chunk.copy(stderr, stderrLength, 0, length);
-				stderrLength += length;
-			}
-			if (length < chunk.length) {
-				stderrClipped = true;
-				truncated = true;
-			}
-			const text = stderrDecoder?.write(chunk);
-			if (text) tail?.append(Buffer.from(text));
-			if (length || tail) scheduleUpdate();
-		});
+		child.stdout?.on("data", output.writeStdout);
+		child.stderr?.on("data", output.writeStderr);
 		const finish = () => {
 			settled = true;
 			clearTimeout(timer);
 			if (killTimer) clearTimeout(killTimer);
 			if (settleTimer) clearTimeout(settleTimer);
-			if (updateTimer) clearTimeout(updateTimer);
-			updateTimer = undefined;
+			output.stop();
 			invocation.signal?.removeEventListener("abort", onAbort);
 			child.stdout?.destroy();
 			child.stderr?.destroy();
 		};
 		const complete = (code: number | null, terminationUnconfirmed = false) => {
 			if (settled) return;
-			const stdoutEnd = stdoutDecoder?.end();
-			if (stdoutEnd) tail?.append(Buffer.from(stdoutEnd));
-			const stderrEnd = stderrDecoder?.end();
-			if (stderrEnd) tail?.append(Buffer.from(stderrEnd));
-			const display = tail?.snapshot();
+			const captured = output.result();
 			finish();
 			resolve({
 				code,
-				stdout: prefixText(stdout, stdoutLength, stdoutClipped),
-				stderr: prefixText(stderr, stderrLength, stderrClipped),
-				truncated,
-				displayOutput: display?.text,
-				displayTruncated: display?.truncated,
+				...captured,
 				cancelled,
 				timedOut,
 				terminationUnconfirmed,
@@ -281,8 +315,7 @@ export const runProcess: Runner = (invocation) =>
 		const terminate = () => {
 			if (settled || cancelled) return;
 			cancelled = true;
-			if (updateTimer) clearTimeout(updateTimer);
-			updateTimer = undefined;
+			output.stop();
 			// The direct process may have already exited while a descendant holds the pipes.
 			if (exited) {
 				complete(exitCode);

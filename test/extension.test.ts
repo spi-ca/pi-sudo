@@ -9,8 +9,9 @@ import type {
 	ExtensionUIContext,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import extension from "../index.js";
+import { run0Extension, sudoExtension as extension } from "../index.js";
 import { runProcess, type Invocation, type Outcome, type Runner, type SudoBackend } from "../src/process.js";
+import type { Run0Shell } from "../src/run0-process.js";
 import { fakeClock } from "./clock.js";
 import type { CallClock } from "../src/render.js";
 import type { Clock } from "../src/sudo.js";
@@ -33,6 +34,7 @@ const ok: Outcome = {
 function fixture(
 	options: {
 		mode?: string;
+		run0?: () => Run0Shell;
 		tty?: boolean;
 		confirm?: () => Promise<boolean>;
 		customUI?: ExtensionUIContext["custom"];
@@ -94,7 +96,8 @@ function fixture(
 			return () => {};
 		},
 	} as unknown as ExtensionAPI;
-	extension(
+	if (options.run0) run0Extension(pi, options.run0, () => options.tty ?? true, options.host ?? (() => {}));
+	else extension(
 		pi,
 		async (invocation) => {
 			calls.push(invocation);
@@ -112,6 +115,7 @@ function fixture(
 	);
 	const ctx = {
 		mode: options.mode ?? "tui",
+		hasUI: options.mode === undefined || options.mode === "tui",
 		cwd: "/tmp",
 		tools: [],
 		executeTool: async () => { throw new Error("sudo_exec must not orchestrate nested tools"); },
@@ -249,10 +253,10 @@ function fixture(
 		command: (args: string) => command(args, ctx),
 		exposure: tool.exposure,
 		renderCall: tool.renderCall!,
-		exec: (signal?: AbortSignal, onUpdate?: Parameters<ToolDefinition["execute"]>[3], id = "id") =>
+		exec: (signal?: AbortSignal, onUpdate?: Parameters<ToolDefinition["execute"]>[3], id = "id", params = { executable: "/usr/bin/id", args: [] as string[] }) =>
 			tool.execute(
 				id,
-				{ executable: "/usr/bin/id", args: [] },
+				params,
 				signal,
 				onUpdate,
 				ctx,
@@ -1907,4 +1911,207 @@ test("only consent advertises permission blocking; terminal auth placeholder sta
 			if (!askpass) expect(f.customOptions[1]).toBeUndefined();
 		} finally { await f.shutdown(); }
 	}
+});
+
+function fakeRun0() {
+	let valid = false;
+	let authOK = true;
+	let opens = 0;
+	let closes = 0;
+	const calls: Invocation[] = [];
+	return {
+		calls,
+		get opens() { return opens; },
+		get closes() { return closes; },
+		expire: () => { valid = false; },
+		cancelAuth: () => { authOK = false; valid = false; },
+		open: (): Run0Shell => {
+			opens++;
+			valid = false;
+			return {
+				close: async () => { closes++; valid = false; },
+				run: async (request) => {
+					calls.push(request);
+					if (request.args[0] === "-k") { valid = false; return ok; }
+					if (request.interactive) {
+						valid = authOK;
+						return authOK ? ok : { ...ok, code: null, cancelled: true };
+					}
+					if (!valid) return { ...ok, code: 1 };
+					return request.captureDisplay ? { ...ok, stdout: "0\n" } : ok;
+				},
+			};
+		},
+	};
+}
+
+test("run0 approval and auth cover different commands until the polkit cache expires", async () => {
+	const fake = fakeRun0();
+	const f = fixture({ run0: fake.open, approvalKeys: ["2"] });
+	const args = ["-u", "a;b", "\x1b[2J", "\n"];
+	await f.exec(undefined, undefined, "first", { executable: "/usr/bin/id", args });
+	const second = await f.exec(undefined, undefined, "second", { executable: "/usr/bin/true", args: [] });
+	expect(second.details).toMatchObject({ code: 0 });
+	expect(f.events).toEqual(["confirm", "stop", "start"]);
+	expect(fake.opens).toBe(1);
+	expect(fake.calls.map(request => request.args)).toEqual([
+		["-n", "-v"], ["-v"], ["-n", "-v"], ["-n", "--pipe", "--", "/usr/bin/id", ...args],
+		["-n", "-v"], ["-n", "--pipe", "--", "/usr/bin/true"],
+	]);
+	expect(fake.calls[3]?.cwd).toBe("/tmp");
+	expect(f.warnings[0]).toContain('Arguments: ["-u","a;b","\\u001b[2J","\\n"]');
+	expect(f.warnings[0]).toContain('Working directory: "/tmp"');
+	expect(f.warnings[0]).toContain("without asking again");
+	fake.expire();
+	await f.exec();
+	expect(f.events.filter(x => x === "confirm")).toHaveLength(2);
+	expect(fake.calls.filter(x => x.interactive)).toHaveLength(2);
+	await f.shutdown();
+	expect(fake.closes).toBe(2);
+	await expect(f.exec()).rejects.toThrow("unavailable");
+	const next = fixture({ run0: fake.open, approvalKeys: ["2"] });
+	await next.exec();
+	expect(fake.opens).toBe(3);
+	expect(fake.calls.filter(x => x.interactive)).toHaveLength(3);
+	await next.shutdown();
+});
+
+test("run0 Enter defaults to NO, and expiry or lock never carries approval forward", async () => {
+	const fake = fakeRun0();
+	const no = fixture({ run0: fake.open, approvalKeys: ["\r"] });
+	await expect(no.exec()).rejects.toThrow("declined");
+	expect(fake.opens).toBe(0);
+	let approve = true;
+	const f = fixture({ run0: fake.open, confirm: async () => approve });
+	await f.exec();
+	await f.command("lock");
+	expect(fake.calls.at(-1)?.args).toEqual(["-k"]);
+	expect(fake.closes).toBe(1);
+	approve = false;
+	const afterLock = fake.calls.length;
+	await expect(f.exec()).rejects.toThrow("declined");
+	expect(fake.calls).toHaveLength(afterLock);
+	approve = true;
+	await f.exec();
+	const afterApproval = fake.calls.length;
+	fake.expire();
+	approve = false;
+	await expect(f.exec()).rejects.toThrow("declined");
+	expect(fake.calls.slice(afterApproval).map(call => call.args)).toEqual([["-n", "-v"]]);
+	expect(fake.closes).toBe(2);
+});
+
+test("run0 auth cancellation closes the shell and never executes the target", async () => {
+	const fake = fakeRun0();
+	fake.cancelAuth();
+	const f = fixture({ run0: fake.open, approvalKeys: ["2"] });
+	await expect(f.exec()).rejects.toThrow("authentication cancelled or failed");
+	expect(fake.calls.map(call => call.args)).toEqual([["-n", "-v"], ["-v"]]);
+	expect(fake.closes).toBe(1);
+	expect(f.events).toEqual(["confirm", "stop", "start"]);
+});
+
+test("run0 serializes confirmation and fences approval on shutdown", async () => {
+	const fake = fakeRun0();
+	let approve!: (value: boolean) => void;
+	const f = fixture({ run0: fake.open, confirm: () => new Promise(resolve => { approve = resolve; }) });
+	const request = f.exec();
+	const cancelled = request.catch((error: unknown) => error);
+	await expect(f.exec(undefined, undefined, "parallel")).rejects.toThrow("busy");
+	await f.shutdown();
+	approve(true);
+	expect(String(await cancelled)).toContain("cancelled");
+	expect(fake.opens).toBe(0);
+});
+
+test("run0 rejects non-TUI requests without opening a shell", async () => {
+	const fake = fakeRun0();
+	await expect(fixture({ run0: fake.open, mode: "print" }).exec()).rejects.toThrow("requires Pi TUI");
+	expect(fake.opens).toBe(0);
+});
+
+test("run0 never executes without a successful noninteractive check after authentication", async () => {
+	const fake = fakeRun0();
+	const f = fixture({ run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(request) {
+			const result = await shell.run(request);
+			if (request.interactive) fake.expire();
+			return result;
+		} };
+	}, approvalKeys: ["2"] });
+	await expect(f.exec()).rejects.toThrow("polkit did not retain authentication");
+	expect(fake.calls.map(call => call.args)).toEqual([["-n", "-v"], ["-v"], ["-n", "-v"]]);
+	expect(fake.closes).toBe(1);
+});
+
+test("run0 does not retry an ordinary nonzero exit or infer that authorization expired", async () => {
+	const fake = fakeRun0();
+	const f = fixture({ run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(request) {
+			const result = await shell.run(request);
+			return request.captureDisplay ? { ...result, code: 1 } : result;
+		} };
+	}, approvalKeys: ["2"] });
+	await f.exec();
+	expect(fake.calls.filter(call => call.captureDisplay)).toHaveLength(1);
+	expect(fake.calls.filter(call => call.interactive)).toHaveLength(1);
+	expect(fake.closes).toBe(0);
+	await f.shutdown();
+	expect(fake.closes).toBe(1);
+});
+
+test("run0 approval preserves argument whitespace at terminal wrap boundaries", async () => {
+	const fake = fakeRun0();
+	const f = fixture({ run0: fake.open, columns: 42, rows: 42, approvalKeys: ["2"] });
+	const argument = "prefix-".repeat(4) + "   trailing-value  ";
+	await f.exec(undefined, undefined, "wrap", { executable: "/usr/bin/id", args: [argument] });
+	const disclosure = f.approvalFrames[0]!.map(line => line.trim()).join("");
+	expect(disclosure).toContain(`"${argument.replaceAll(" ", "\\u0020")}"`);
+	expect(fake.calls.at(-1)?.args.at(-1)).toBe(argument);
+	await f.shutdown();
+});
+
+
+test("run0 session consent expires even when polkit remains authorized", async () => {
+	const fake = fakeRun0();
+	let approve = true;
+	const f = fixture({ run0: fake.open, confirm: async () => approve });
+	await f.exec();
+	const original = Date.now;
+	const later = original() + 5 * 60_000;
+	try {
+		Date.now = () => later;
+		approve = false;
+		await expect(f.exec()).rejects.toThrow("declined");
+	} finally {
+		Date.now = original;
+		await f.shutdown();
+	}
+	expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(1);
+	expect(fake.closes).toBe(1);
+});
+
+
+test("time spent authenticating counts against the run0 approval limit", async () => {
+	const fake = fakeRun0();
+	const now = Date.now;
+	const elapsed = now() + 5 * 60_000;
+	const f = fixture({ run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(request) {
+			const result = await shell.run(request);
+			if (request.interactive) Date.now = () => elapsed;
+			return result;
+		} };
+	}, approvalKeys: ["2"] });
+	try {
+		await expect(f.exec()).rejects.toThrow("session approval expired");
+	} finally {
+		Date.now = now;
+		await f.shutdown();
+	}
+	expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(0);
+	expect(fake.closes).toBe(1);
 });
