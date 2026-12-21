@@ -2280,3 +2280,27 @@ test("run0 lock reports cleanup failure from a cancelled in-flight request", asy
 	expect(f.messages.at(-1)).toBe("run0 · Unavailable until Pi restarts");
 	await f.shutdown();
 });
+
+test("run0 lock revokes requests already waiting for idle expiry cleanup", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	let complete!: () => void;
+	const cleanup = new Promise<void>(resolve => { complete = resolve; });
+	const f = fixture({ clock: time.scheduler, approvalKeys: ["2"], run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(invocation) {
+			if (invocation.args[0] === "-k") await cleanup;
+			return shell.run(invocation);
+		} };
+	} });
+	await f.command("unlock 1");
+	time.advance(60_000);
+	const result = f.exec().catch((error: unknown) => error);
+	const locked = f.command("lock");
+	complete();
+	await locked;
+	expect(String(await result)).toContain("cancelled by lock");
+	expect(f.events.filter(event => event === "confirm")).toHaveLength(1);
+	expect(fake.opens).toBe(1);
+	await f.shutdown();
+});

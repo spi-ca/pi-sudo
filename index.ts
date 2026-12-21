@@ -670,6 +670,7 @@ export function run0Extension(
 	let pending: { abort: AbortController; settled: Promise<void> } | undefined;
 	let closing: Promise<void> | undefined;
 	let expiring: Promise<void> | undefined;
+	let lockEpoch = 0;
 	let closed = false;
 	let poisonError: Error | undefined;
 
@@ -727,6 +728,12 @@ export function run0Extension(
 		closing = task;
 		void task.finally(() => { if (closing === task) closing = undefined; }).catch(() => {});
 		return task;
+	}
+
+	async function waitForExpiry(task: Promise<void>) {
+		const epoch = lockEpoch;
+		await task.catch(() => {}); // requireAvailable reports unconfirmed termination.
+		if (epoch !== lockEpoch || closed) throw new Error("run0 request cancelled by lock or shutdown");
 	}
 
 	type RequestContext = Pick<ExtensionToolContext, "mode" | "hasUI" | "ui">;
@@ -820,6 +827,7 @@ export function run0Extension(
 			const [action, duration] = parts;
 			try {
 				if (action === "lock" && parts.length === 1) {
+					lockEpoch++;
 					await lock(true);
 					ctx.ui.notify("run0 · Locked. The next administrator request requires approval.", "info");
 				} else if (action === "status" && parts.length === 1) {
@@ -828,7 +836,7 @@ export function run0Extension(
 						left ? `run0 · Session approved · up to ${Math.ceil(left / 1000)}s left; polkit may expire sooner` : "run0 · Locked", "info");
 				} else if (action === "unlock" && parts.length <= 2) {
 					const minutes = duration === undefined ? defaultMinutes : validMinutes(duration);
-					if (expiring) await expiring.catch(() => {});
+					if (expiring) await waitForExpiry(expiring);
 					if (remaining()) throw new Error("Already unlocked; /sudo lock before opening another window");
 					const req = request(ctx);
 					try {
@@ -862,7 +870,7 @@ export function run0Extension(
 			const args = [...params.args];
 			const cwd = params.cwd ?? ctx.cwd;
 			validateExec(executable, args, cwd);
-			if (expiring) await expiring.catch(() => {});
+			if (expiring) await waitForExpiry(expiring);
 			const req = request(ctx, signal);
 			try {
 				let session = remaining() ? shell : undefined;
