@@ -2097,16 +2097,17 @@ test("run0 session consent expires even when polkit remains authorized", async (
 test("time spent authenticating counts against the run0 approval limit", async () => {
 	const fake = fakeRun0();
 	const now = Date.now;
-	const elapsed = now() + 5 * 60_000;
+	let wall = now();
 	const f = fixture({ run0: () => {
 		const shell = fake.open();
 		return { ...shell, async run(request) {
 			const result = await shell.run(request);
-			if (request.interactive) Date.now = () => elapsed;
+			if (request.interactive) wall += 5 * 60_000;
 			return result;
 		} };
 	}, approvalKeys: ["2"] });
 	try {
+		Date.now = () => wall;
 		await expect(f.exec()).rejects.toThrow("session approval expired");
 	} finally {
 		Date.now = now;
