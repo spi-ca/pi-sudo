@@ -669,8 +669,9 @@ export function run0Extension(
 	const remaining = (window = consent) => approvalRemainingMs(time, window);
 	let pending: { abort: AbortController; settled: Promise<void> } | undefined;
 	let closing: Promise<void> | undefined;
+	let expiring: Promise<void> | undefined;
 	let closed = false;
-	let poisoned = false;
+	let poisonError: Error | undefined;
 
 	let ui: ExtensionUIContext | undefined;
 	let phaseLabel: string | undefined;
@@ -678,8 +679,13 @@ export function run0Extension(
 	function updateStatus() {
 		if (closed || !ui) return;
 		const left = remaining();
-		if (consent && !left) {
-			void lock(false).catch(error => ui?.notify(boundedError(error), "warning"));
+		if (consent && !left && !pending) {
+			// An in-flight probe must be able to finish and ask for fresh consent.
+			// While idle, revoke before closing so a concurrent /sudo lock can join.
+			const task = expiring = lock(true);
+			void task.catch(error => ui?.notify(boundedError(error), "warning")).finally(() => {
+				if (expiring === task) expiring = undefined;
+			});
 			return;
 		}
 		unlockStatus.show(ui, left, phaseLabel);
@@ -691,7 +697,10 @@ export function run0Extension(
 		shell = undefined;
 		updateStatus();
 		try { await previous?.close(); }
-		catch (error) { poisoned = true; throw error; }
+		catch (error) {
+			poisonError = error instanceof Error ? error : new Error(String(error));
+			throw poisonError;
+		}
 	}
 
 	function lock(revoke: boolean): Promise<void> {
@@ -712,6 +721,7 @@ export function run0Extension(
 				}
 			} finally {
 				await dispose();
+				if (poisonError) throw poisonError;
 			}
 		})();
 		closing = task;
@@ -721,7 +731,7 @@ export function run0Extension(
 
 	type RequestContext = Pick<ExtensionToolContext, "mode" | "hasUI" | "ui">;
 	function requireAvailable(ctx: RequestContext) {
-		if (closed || closing || pending || poisoned)
+		if (closed || closing || pending || poisonError)
 			throw new Error("run0 is busy, cancelled or unavailable");
 		ensureHost();
 		if (ctx.mode !== "tui" || !ctx.hasUI || !hasTerminal())
@@ -814,10 +824,11 @@ export function run0Extension(
 					ctx.ui.notify("run0 · Locked. The next administrator request requires approval.", "info");
 				} else if (action === "status" && parts.length === 1) {
 					const left = remaining();
-					ctx.ui.notify(poisoned ? "run0 · Unavailable until Pi restarts" : pending ? "run0 · Request in progress" :
+					ctx.ui.notify(poisonError ? "run0 · Unavailable until Pi restarts" : pending ? "run0 · Request in progress" :
 						left ? `run0 · Session approved · up to ${Math.ceil(left / 1000)}s left; polkit may expire sooner` : "run0 · Locked", "info");
 				} else if (action === "unlock" && parts.length <= 2) {
 					const minutes = duration === undefined ? defaultMinutes : validMinutes(duration);
+					if (expiring) await expiring.catch(() => {});
 					if (remaining()) throw new Error("Already unlocked; /sudo lock before opening another window");
 					const req = request(ctx);
 					try {
@@ -851,6 +862,7 @@ export function run0Extension(
 			const args = [...params.args];
 			const cwd = params.cwd ?? ctx.cwd;
 			validateExec(executable, args, cwd);
+			if (expiring) await expiring.catch(() => {});
 			const req = request(ctx, signal);
 			try {
 				let session = remaining() ? shell : undefined;
