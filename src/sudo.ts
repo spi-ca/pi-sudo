@@ -28,12 +28,27 @@ export type Clock = {
 	setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
 	clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 };
-const clock: Clock = {
+export const approvalClock: Clock = {
 	now: () => performance.now(),
-	wallNow: Date.now,
+	wallNow: () => Date.now(),
 	setTimeout,
 	clearTimeout,
 };
+
+export type ApprovalDeadline = { deadline: number; wallDeadline?: number };
+
+export function approvalDeadline(clock: Clock, minutes: number): ApprovalDeadline {
+	const ms = minutes * 60_000;
+	const wall = clock.wallNow?.();
+	return { deadline: clock.now() + ms, wallDeadline: wall === undefined ? undefined : wall + ms };
+}
+
+export function approvalRemainingMs(clock: Clock, approval?: ApprovalDeadline): number {
+	if (!approval) return 0;
+	// Wall time also expires an approval across suspend; monotonic time prevents rollback extending it.
+	return Math.max(0, Math.min(approval.deadline - clock.now(),
+		approval.wallDeadline === undefined ? Infinity : approval.wallDeadline - clock.wallNow!()));
+}
 
 export function validMinutes(input: string): number {
 	if (!/^(?:[1-9]|[1-9][0-9]|1[0-7][0-9]|180)$/.test(input))
@@ -114,7 +129,7 @@ export class SudoAccess {
 	constructor(
 		private readonly run: Runner,
 		private readonly sudo: string | (() => SudoBackend),
-		private readonly time: Clock = clock,
+		private readonly time: Clock = approvalClock,
 		private readonly onChange: () => void = () => {},
 		private readonly onExpiryError: (error: unknown) => void = () => {},
 	) {}
@@ -122,14 +137,7 @@ export class SudoAccess {
 	/** Also initiates revocation when a delayed timer has not yet observed expiry. */
 	remainingMs(): number {
 		if (this.deadline === undefined) return 0;
-		// Wall time additionally expires a grant across OS suspend; monotonic time
-		// prevents clock rollback from extending it. A forward clock jump locks early.
-		const remaining = Math.min(
-			this.deadline - this.time.now(),
-			this.wallDeadline === undefined
-				? Infinity
-				: this.wallDeadline - this.time.wallNow!(),
-		);
+		const remaining = approvalRemainingMs(this.time, { deadline: this.deadline, wallDeadline: this.wallDeadline });
 		if (remaining <= 0) {
 			void this.lock().catch(this.onExpiryError);
 			return 0;
@@ -207,8 +215,7 @@ export class SudoAccess {
 		const pending = this.pendingReauth;
 		if (!pending || pending.ticket !== ticket || pending.generation !== this.generation)
 			throw new Error("Reauth was revoked");
-		const remaining = Math.min(pending.deadline - this.time.now(),
-			pending.wallDeadline === undefined ? Infinity : pending.wallDeadline - this.time.wallNow!());
+		const remaining = approvalRemainingMs(this.time, pending);
 		if (remaining <= 0) {
 			void this.lock().catch(this.onExpiryError);
 			throw new Error("Reauth expired");
@@ -305,12 +312,9 @@ export class SudoAccess {
 				if (generation !== this.generation)
 					throw new Error("Unlock was revoked");
 				// Reauth never resets either clock, even while consent/authentication takes time.
-				const now = this.time.now();
-				const wallNow = this.time.wallNow?.();
-				const deadline = originalDeadline ?? now + minutes! * 60_000;
-				const wallDeadline = originalDeadline === undefined && wallNow !== undefined
-					? wallNow + minutes! * 60_000 : originalWallDeadline;
-				const remaining = Math.min(deadline - now, wallDeadline === undefined ? Infinity : wallDeadline - wallNow!);
+				const { deadline, wallDeadline } = originalDeadline === undefined
+					? approvalDeadline(this.time, minutes!) : { deadline: originalDeadline, wallDeadline: originalWallDeadline };
+				const remaining = approvalRemainingMs(this.time, { deadline, wallDeadline });
 				if (remaining <= 0) throw new Error("Reauth expired before completion");
 				this.deadline = deadline;
 				this.wallDeadline = wallDeadline;

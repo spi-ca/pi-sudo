@@ -96,7 +96,7 @@ function fixture(
 			return () => {};
 		},
 	} as unknown as ExtensionAPI;
-	if (options.run0) run0Extension(pi, options.run0, () => options.tty ?? true, options.host ?? (() => {}));
+	if (options.run0) run0Extension(pi, options.run0, () => options.tty ?? true, options.host ?? (() => {}), undefined, options.clock);
 	else extension(
 		pi,
 		async (invocation) => {
@@ -2171,5 +2171,136 @@ test("run0 explicit unlock rejects invalid durations and is revoked by lock whil
 	expect(fake.opens).toBe(0);
 	await f.command("status");
 	expect(f.messages.at(-1)).toBe("run0 · Locked");
+	await f.shutdown();
+});
+
+
+test("run0 shares the sudo status countdown, and clears it on lock, expiry and shutdown", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	const f = fixture({ run0: fake.open, clock: time.scheduler, approvalKeys: ["2"] });
+	await f.command("unlock 60");
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 60:00");
+	expect(time.count()).toBe(1);
+	time.advance(1000);
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 59:59");
+	await f.command("lock");
+	expect(f.statuses.at(-1)?.text).toBe("");
+	expect(time.count()).toBe(0);
+
+	await f.command("unlock 1");
+	time.advance(30_000);
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 0:30");
+	expect(f.boldLabels.at(-1)).toBe("⚡ run0 · unlocked 0:30");
+	time.advance(30_000);
+	expect(f.statuses.at(-1)?.text).toBe("");
+	expect(time.count()).toBe(0);
+	await f.command("lock"); // Await the same in-flight expiry cleanup.
+	expect(fake.calls.at(-1)?.args).toEqual(["-k"]);
+	expect(fake.closes).toBe(2);
+
+	await f.exec();
+	expect(f.statuses.at(-1)?.text).toBe("⚡ run0 · unlocked 5:00");
+	await f.shutdown();
+	expect(f.statuses.at(-1)?.text).toBe("");
+	expect(time.count()).toBe(0);
+	expect(fake.closes).toBe(3);
+});
+
+
+test("run0 countdown expiry during a probe still allows fresh approval", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	let expireDuringProbe = false;
+	const f = fixture({ clock: time.scheduler, approvalKeys: ["2"], run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(request) {
+			if (expireDuringProbe && request.args[0] === "-n" && request.args[1] === "-v") {
+				expireDuringProbe = false;
+				time.advance(1000);
+				expect(request.signal?.aborted).toBe(false);
+			}
+			return shell.run(request);
+		} };
+	} });
+	await f.command("unlock 1");
+	time.advance(59_000);
+	expireDuringProbe = true;
+	await f.exec();
+	expect(f.events.filter(event => event === "confirm")).toHaveLength(2);
+	expect(fake.opens).toBe(2);
+	await f.shutdown();
+});
+
+test("run0 waits for idle expiry cleanup before asking for fresh approval", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	let finishCleanup!: () => void;
+	const cleanup = new Promise<void>(resolve => { finishCleanup = resolve; });
+	const f = fixture({ clock: time.scheduler, approvalKeys: ["2"], run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(request) {
+			if (request.args[0] === "-k") await cleanup;
+			return shell.run(request);
+		} };
+	} });
+	await f.command("unlock 1");
+	time.advance(60_000);
+	const next = f.exec();
+	expect(f.events.filter(event => event === "confirm")).toHaveLength(1);
+	finishCleanup();
+	await next;
+	expect(f.events.filter(event => event === "confirm")).toHaveLength(2);
+	expect(fake.opens).toBe(2);
+	await f.shutdown();
+});
+
+test("run0 lock reports cleanup failure from a cancelled in-flight request", async () => {
+	const fake = fakeRun0();
+	let started!: () => void;
+	const running = new Promise<void>(resolve => { started = resolve; });
+	const f = fixture({ approvalKeys: ["2"], run0: () => {
+		const shell = fake.open();
+		return {
+			async run(request) {
+				if (!request.captureDisplay) return shell.run(request);
+				started();
+				await new Promise<void>(resolve => request.signal!.addEventListener("abort", () => resolve(), { once: true }));
+				return { ...ok, code: null, cancelled: true };
+			},
+			async close() { throw new Error("run0 shell termination could not be confirmed"); },
+		};
+	} });
+	const execution = f.exec().catch((error: unknown) => error);
+	await running;
+	await f.command("lock");
+	expect(String(await execution)).toContain("termination could not be confirmed");
+	expect(f.messages.at(-1)).toContain("termination could not be confirmed");
+	await f.command("status");
+	expect(f.messages.at(-1)).toBe("run0 · Unavailable until Pi restarts");
+	await f.shutdown();
+});
+
+test("run0 lock revokes requests already waiting for idle expiry cleanup", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	let complete!: () => void;
+	const cleanup = new Promise<void>(resolve => { complete = resolve; });
+	const f = fixture({ clock: time.scheduler, approvalKeys: ["2"], run0: () => {
+		const shell = fake.open();
+		return { ...shell, async run(invocation) {
+			if (invocation.args[0] === "-k") await cleanup;
+			return shell.run(invocation);
+		} };
+	} });
+	await f.command("unlock 1");
+	time.advance(60_000);
+	const result = f.exec().catch((error: unknown) => error);
+	const locked = f.command("lock");
+	complete();
+	await locked;
+	expect(String(await result)).toContain("cancelled by lock");
+	expect(f.events.filter(event => event === "confirm")).toHaveLength(1);
+	expect(fake.opens).toBe(1);
 	await f.shutdown();
 });
