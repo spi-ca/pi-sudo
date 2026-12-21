@@ -615,7 +615,7 @@ function registerExecTool(
 	return callRenderer;
 }
 
-async function authenticateOnTerminal(ctx: ExtensionToolContext, authenticate: () => Promise<Outcome>, cancel: () => void): Promise<Outcome> {
+async function authenticateOnTerminal(ctx: Pick<ExtensionToolContext, "ui">, authenticate: () => Promise<Outcome>, cancel: () => void): Promise<Outcome> {
 	const result = await ctx.ui.custom<{ outcome: Outcome } | { error: unknown }>((tui, _theme, _keys, done) => {
 		void (async () => {
 			let stopped = false;
@@ -661,11 +661,11 @@ export function run0Extension(
 	authenticate = authenticateOnTerminal,
 ): void {
 	let shell: Run0Shell | undefined;
-	// -n -v also succeeds under unconditional polkit policy. Keep an independent,
-	// fixed upper bound so a policy grant cannot turn into indefinite Pi consent.
-	const consentMs = 5 * 60_000;
-	let consent: { monotonic: number; wall: number } | undefined;
-	const hasConsent = () => Boolean(consent && performance.now() < consent.monotonic && Date.now() < consent.wall);
+	const defaultMinutes = 5;
+	type Consent = { monotonic: number; wall: number; explicit: boolean };
+	let consent: Consent | undefined;
+	const remaining = (window = consent) => window
+		? Math.max(0, Math.min(window.monotonic - performance.now(), window.wall - Date.now())) : 0;
 	let pending: { abort: AbortController; settled: Promise<void> } | undefined;
 	let closing: Promise<void> | undefined;
 	let closed = false;
@@ -701,112 +701,165 @@ export function run0Extension(
 		return task;
 	}
 
+	type RequestContext = Pick<ExtensionToolContext, "mode" | "hasUI" | "ui">;
+	function requireAvailable(ctx: RequestContext) {
+		if (closed || closing || pending || poisoned)
+			throw new Error("run0 is busy, cancelled or unavailable");
+		ensureHost();
+		if (ctx.mode !== "tui" || !ctx.hasUI || !hasTerminal())
+			throw new Error("run0 requires Pi TUI and real terminal input/output");
+	}
+
+	function request(ctx: RequestContext, signal?: AbortSignal) {
+		requireAvailable(ctx);
+		if (signal?.aborted) throw new Error("run0 request cancelled");
+		const abort = new AbortController();
+		const cancel = () => abort.abort();
+		signal?.addEventListener("abort", cancel, { once: true });
+		let settle!: () => void;
+		pending = { abort, settled: new Promise<void>(resolve => { settle = resolve; }) };
+		const checkCancellation = () => {
+			if (abort.signal.aborted || signal?.aborted || closed) throw new Error("run0 request cancelled");
+		};
+		const phase = (text?: string) => ctx.ui.setStatus("pi-sudo", text && ctx.ui.theme.fg("warning", `⏳ run0 · ${text}`));
+		const invoke = (session: Run0Shell, args: string[], timeoutMs: number, options: Partial<Parameters<Runner>[0]> = {}) =>
+			session.run({ ...options, executable: "/usr/bin/run0", args, timeoutMs, signal: abort.signal });
+		const checkAuth = async (session: Run0Shell) => {
+			phase("checking authentication");
+			const probe = await invoke(session, ["-n", "-v"], 5000);
+			checkCancellation();
+			if (probe.cancelled || probe.timedOut || probe.code === null)
+				throw new Error("run0 authentication check interrupted");
+			return probe.code === 0;
+		};
+		const refreshAuth = async (session: Run0Shell, window: Consent) => {
+			phase("authentication");
+			const auth = await authenticate(ctx, () => {
+				checkCancellation();
+				const budget = remaining(window);
+				if (!budget) throw new Error("run0 session approval expired; request again");
+				return invoke(session, ["-v"], Math.min(120_000, budget), { interactive: true });
+			}, cancel);
+			checkCancellation();
+			if (auth.code !== 0 || auth.cancelled || auth.timedOut)
+				throw new Error("run0 authentication cancelled or failed; command not run");
+			if (!await checkAuth(session))
+				throw new Error("polkit did not retain authentication for this run0 terminal; command not run");
+		};
+		const approve = async (minutes: number, explicit: boolean, details: string[] = []) => {
+			phase("approval");
+			const accepted = await approveDisclosure(ctx.ui, [
+				`Allow administrator commands via run0 for up to ${minutes} ${minutes === 1 ? "minute" : "minutes"}?`,
+				"The model can run other admin commands without asking again.",
+				...(explicit ? ["Polkit may ask you to authenticate again before the window ends."] : []),
+				...details,
+				"Ordinary bash is not elevated. Use /sudo lock to revoke approval.",
+			].join("\n"), abort.signal);
+			checkCancellation();
+			if (!accepted) throw new Error("run0 session approval declined");
+			const ms = minutes * 60_000;
+			return { monotonic: performance.now() + ms, wall: Date.now() + ms, explicit };
+		};
+		const openApproved = async (window: Consent) => {
+			checkCancellation();
+			if (!remaining(window)) throw new Error("run0 session approval expired; request again");
+			const session = shell = openShell();
+			if (!await checkAuth(session)) await refreshAuth(session, window);
+			checkCancellation();
+			if (!remaining(window)) throw new Error("run0 session approval expired; request again");
+			consent = window;
+			return session;
+		};
+		return {
+			abort, phase, checkCancellation, invoke, checkAuth, refreshAuth, approve, openApproved,
+			finish() {
+				signal?.removeEventListener("abort", cancel);
+				pending = undefined;
+				settle();
+				if (!closed) phase();
+			},
+		};
+	}
+
 	pi.registerCommand("sudo", {
-		description: "run0 approval and authentication status, lock, or help",
+		description: "run0 unlock [1–180 minutes], status, lock, or help",
 		async handler(raw, ctx) {
-			const action = raw.trim();
-			if (action === "lock") {
-				try {
+			const parts = raw.trim().split(/\s+/);
+			const [action, duration] = parts;
+			try {
+				if (action === "lock" && parts.length === 1) {
 					await lock(true);
 					ctx.ui.notify("run0 · Locked. The next administrator request requires approval.", "info");
-				} catch (error) {
-					ctx.ui.notify(boundedError(`run0 · Lock cleanup: ${String(error)}`), "warning");
-				}
-			} else if (action === "status") {
-				ctx.ui.notify(poisoned ? "run0 · Unavailable until Pi restarts" : pending ? "run0 · Request in progress" :
-					hasConsent() ? "run0 · Session approved; polkit is checked before each command" : "run0 · Locked", "info");
-			} else {
-				ctx.ui.notify("run0 · Approve once for sudo_exec (up to 5 minutes, only while polkit authorizes). No pre-unlock needed. /sudo lock revokes approval; /sudo status shows its state.", "info");
+				} else if (action === "status" && parts.length === 1) {
+					const left = remaining();
+					ctx.ui.notify(poisoned ? "run0 · Unavailable until Pi restarts" : pending ? "run0 · Request in progress" :
+						left ? `run0 · Session approved · up to ${Math.ceil(left / 1000)}s left; polkit may expire sooner` : "run0 · Locked", "info");
+				} else if (action === "unlock" && parts.length <= 2) {
+					const minutes = duration === undefined ? defaultMinutes : validMinutes(duration);
+					if (remaining()) throw new Error("Already unlocked; /sudo lock before opening another window");
+					const req = request(ctx);
+					try {
+						if (shell) await dispose();
+						req.checkCancellation();
+						const window = await req.approve(minutes, true);
+						req.phase("waiting for idle");
+						await waitForIdleOrRevoked(() => ctx.waitForIdle(), req.abort.signal);
+						await req.openApproved(window);
+						req.checkCancellation();
+						ctx.ui.notify(`run0 · Approved for up to ${minutes} min. Polkit may need reauthentication sooner.`, "info");
+					} catch (error) {
+						await dispose();
+						throw error;
+					} finally {
+						req.finish();
+					}
+				} else if ((action === "" || action === "help") && parts.length === 1) {
+					ctx.ui.notify("run0 · /sudo unlock [1–180 minutes] (default 5) | /sudo status | /sudo lock. Without explicit unlock, the first sudo_exec asks for a five-minute window.", "info");
+				} else throw new Error("Usage: /sudo unlock [minutes] | /sudo status | /sudo lock");
+			} catch (error) {
+				ctx.ui.notify(boundedError(safeText(`run0 · ${String(error)}`)), "warning");
 			}
 		},
 	});
 
 	const renderer = registerExecTool(pi,
-		"Execute one absolute executable with argv via run0 under a user-approved Pi session window (up to 5 minutes, subject to polkit). No shell or password parameters. 60s execution timeout.",
+		"Execute one absolute executable with argv via run0 under a user-approved Pi session window, subject to polkit. No shell or password parameters. 60s execution timeout.",
 		async (params, ctx, signal, onOutput) => {
-			if (closed || closing || pending || poisoned || signal?.aborted)
-				throw new Error("run0 is busy, cancelled or unavailable");
-			ensureHost();
-			if (ctx.mode !== "tui" || !ctx.hasUI || !hasTerminal())
-				throw new Error("run0 requires Pi TUI and real terminal input/output");
 			const { executable } = params;
 			const args = [...params.args];
 			const cwd = params.cwd ?? ctx.cwd;
 			validateExec(executable, args, cwd);
-			const abort = new AbortController();
-			const onAbort = () => abort.abort();
-			signal?.addEventListener("abort", onAbort, { once: true });
-			let settle!: () => void;
-			pending = { abort, settled: new Promise<void>(resolve => { settle = resolve; }) };
-			let accessedShell = false;
-			const checkCancellation = () => {
-				if (abort.signal.aborted || signal?.aborted || closed) throw new Error("run0 request cancelled");
-			};
-			const phase = (text?: string) => ctx.ui.setStatus("pi-sudo", text && ctx.ui.theme.fg("warning", `⏳ run0 · ${text}`));
-			const invoke = (session: Run0Shell, args: string[], timeoutMs: number, options: Partial<Parameters<Runner>[0]> = {}) =>
-				session.run({ ...options, executable: "/usr/bin/run0", args, timeoutMs, signal: abort.signal });
-			const checkAuth = async (session: Run0Shell) => {
-				phase("checking authentication");
-				const probe = await invoke(session, ["-n", "-v"], 5000);
-				checkCancellation();
-				if (probe.cancelled || probe.timedOut || probe.code === null)
-					throw new Error("run0 authentication check interrupted");
-				return probe.code === 0;
-			};
+			const req = request(ctx, signal);
 			try {
-				let session = hasConsent() ? shell : undefined;
-				if (session) {
-					accessedShell = true;
-					if (!await checkAuth(session) || !hasConsent()) session = undefined;
+				let session = remaining() ? shell : undefined;
+				if (session && !await req.checkAuth(session)) {
+					if (consent?.explicit && remaining()) await req.refreshAuth(session, consent);
+					else session = undefined;
 				}
+				if (session && !remaining()) session = undefined;
 				if (!session) {
 					if (shell) await dispose();
-					checkCancellation();
-					phase("approval");
-					const approved = await approveDisclosure(ctx.ui, [
-						"Allow administrator commands via run0 for up to 5 minutes?",
-						"The model can run other admin commands without asking again.",
+					req.checkCancellation();
+					const window = await req.approve(defaultMinutes, false, [
 						`First executable: ${discloseArgv(executable)}`,
 						`Arguments: ${discloseArgv(args)}`,
 						`Working directory: ${discloseArgv(cwd)}`,
-						"Ordinary bash is not elevated. Use /sudo lock to revoke approval.",
-					].join("\n"), abort.signal);
-					checkCancellation();
-					if (!approved) throw new Error("run0 session approval declined");
-					const deadline = { monotonic: performance.now() + consentMs, wall: Date.now() + consentMs };
-					accessedShell = true;
-					const fresh = shell = openShell();
-					if (!await checkAuth(fresh)) {
-						phase("authentication");
-						const auth = await authenticate(ctx, () => {
-							checkCancellation();
-							return invoke(fresh, ["-v"], 120_000, { interactive: true });
-						}, onAbort);
-						checkCancellation();
-						if (auth.code !== 0 || auth.cancelled || auth.timedOut)
-							throw new Error("run0 authentication cancelled or failed; command not run");
-						if (!await checkAuth(fresh))
-							throw new Error("polkit did not retain authentication for this run0 terminal; command not run");
-					}
-					checkCancellation();
-					consent = deadline;
-					session = fresh;
+					]);
+					session = await req.openApproved(window);
 				}
-				phase();
-				checkCancellation();
-				if (!hasConsent()) throw new Error("run0 session approval expired; request again");
-				const result = await invoke(session, ["-n", "--pipe", "--", executable, ...args], 60_000,
+				req.phase();
+				req.checkCancellation();
+				const budget = remaining();
+				if (!budget) throw new Error("run0 session approval expired; request again");
+				const result = await req.invoke(session, ["-n", "--pipe", "--", executable, ...args], Math.min(60_000, budget),
 					{ cwd, onOutput, captureDisplay: true });
-				if (result.cancelled || result.timedOut || result.code === null || abort.signal.aborted) await dispose();
+				if (result.cancelled || result.timedOut || result.code === null || req.abort.signal.aborted) await dispose();
 				return result;
 			} catch (error) {
-				if (accessedShell) await dispose();
+				await dispose();
 				throw error;
 			} finally {
-				signal?.removeEventListener("abort", onAbort);
-				pending = undefined;
-				settle();
-				if (!closed) phase();
+				req.finish();
 			}
 		});
 

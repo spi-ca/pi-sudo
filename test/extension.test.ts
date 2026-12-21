@@ -2116,3 +2116,60 @@ test("time spent authenticating counts against the run0 approval limit", async (
 	expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(0);
 	expect(fake.closes).toBe(1);
 });
+
+test("run0 /sudo unlock 60 keeps explicit consent through earlier polkit expiry without renewal", async () => {
+	const fake = fakeRun0();
+	let allow = true;
+	const f = fixture({ run0: fake.open, confirm: async () => allow });
+	const original = Date.now;
+	let wall = original();
+	try {
+		Date.now = () => wall;
+		await f.command("unlock 60");
+		expect(f.events).toEqual(["confirm", "idle", "stop", "start"]);
+		expect(f.warnings[0]).toContain("up to 60 minutes");
+		expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(0);
+		await f.command("status");
+		expect(f.messages.at(-1)).toMatch(/up to (3600|3599)s left/);
+		await f.exec();
+		wall += 10 * 60_000;
+		fake.expire();
+		await f.exec();
+		expect(f.events.filter(x => x === "confirm")).toHaveLength(1);
+		expect(fake.calls.filter(x => x.interactive)).toHaveLength(2);
+		expect(fake.opens).toBe(1);
+		await f.command("unlock 60");
+		expect(f.messages.at(-1)).toContain("Already unlocked");
+		wall += 50 * 60_000;
+		await f.command("status");
+		expect(f.messages.at(-1)).toBe("run0 · Locked");
+		allow = false;
+		await expect(f.exec()).rejects.toThrow("declined");
+		expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(2);
+	} finally {
+		Date.now = original;
+		await f.shutdown();
+	}
+});
+
+test("run0 explicit unlock rejects invalid durations and is revoked by lock while waiting for idle", async () => {
+	const fake = fakeRun0();
+	let idleStarted!: () => void;
+	const waiting = new Promise<void>(resolve => { idleStarted = resolve; });
+	const f = fixture({ run0: fake.open, approvalKeys: ["2"], waitForIdle: async () => {
+		idleStarted();
+		await new Promise(() => {});
+	} });
+	await f.command("unlock 181");
+	expect(f.messages.at(-1)).toContain("1 to 180");
+	expect(fake.opens).toBe(0);
+	const unlocking = f.command("unlock 60");
+	await waiting;
+	await f.command("lock");
+	await unlocking;
+	expect(fake.calls).toHaveLength(0);
+	expect(fake.opens).toBe(0);
+	await f.command("status");
+	expect(f.messages.at(-1)).toBe("run0 · Locked");
+	await f.shutdown();
+});
