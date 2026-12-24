@@ -630,6 +630,7 @@ async function authenticateOnTerminal(ctx: Pick<ExtensionToolContext, "ui">, aut
 					previousRaw = Boolean(process.stdin.isRaw);
 					process.stdin.setRawMode(true);
 				}
+				tui.terminal.write("run0 · Check the system dialog or terminal prompt (Ctrl+C to cancel).\r\n");
 				const outcome = await authenticate();
 				return { outcome };
 			} catch (error) {
@@ -769,7 +770,12 @@ export function run0Extension(
 			checkCancellation();
 			if (probe.timedOut) throw new Error(`run0 -n -v ${stage} verification timed out; command not run`);
 			if (probe.cancelled || probe.code === null)
-				throw new Error("run0 authentication check interrupted");
+				throw new Error(`run0 ${stage} authentication check interrupted; command not run`);
+			if (stage === "post-auth" && probe.code !== 0) {
+				const margin = session.authPtyMarginMs;
+				const timing = margin === undefined ? "unavailable" : `${margin}ms`;
+				throw new Error(`run0 -v succeeded but -n -v failed on the same terminal (exit ${probe.code}; estimated auth start minus PTY ctime: ${timing}); check polkit temporary authorization; command not run`);
+			}
 			return probe.code === 0;
 		};
 		const refreshAuth = async (session: Run0Shell, window: Consent) => {
@@ -784,13 +790,14 @@ export function run0Extension(
 			if (auth.timedOut) throw new Error("run0 -v interactive authentication timed out; command not run");
 			if (auth.code !== 0 || auth.cancelled)
 				throw new Error("run0 authentication cancelled or failed; command not run");
-			if (!await checkAuth(session, "post-auth"))
-				throw new Error("run0 -v succeeded but -n -v failed on the same terminal; check polkit session and authentication retention; command not run");
+			if (!remaining(window)) throw new Error("run0 session approval expired; request again");
+			await checkAuth(session, "post-auth");
 		};
-		const approve = async (minutes: number, explicit: boolean, details: string[] = []) => {
+		const approve = async (minutes: number, explicit: boolean, details: string[] = [], previous?: Consent) => {
 			phase("approval");
 			const accepted = await approveDisclosure(ctx.ui, [
-				`Allow administrator commands via run0 for up to ${minutes} ${minutes === 1 ? "minute" : "minutes"}?`,
+				previous ? `Reauthenticate run0 for the remaining window (at most ${minutes} min; no extension)?` :
+					`Allow administrator commands via run0 for up to ${minutes} ${minutes === 1 ? "minute" : "minutes"}?`,
 				"The model can run other admin commands without asking again.",
 				...(explicit ? ["Polkit may ask you to authenticate again before the window ends."] : []),
 				...details,
@@ -798,7 +805,7 @@ export function run0Extension(
 			].join("\n"), abort.signal);
 			checkCancellation();
 			if (!accepted) throw new Error("run0 session approval declined");
-			return { ...approvalDeadline(time, minutes), explicit };
+			return previous ?? { ...approvalDeadline(time, minutes), explicit };
 		};
 		const openApproved = async (window: Consent) => {
 			checkCancellation();
@@ -823,7 +830,7 @@ export function run0Extension(
 	}
 
 	pi.registerCommand("sudo", {
-		description: "run0 unlock [1–180 minutes], status, lock, or help",
+		description: "run0 unlock [1–180 minutes], reauth, status, lock, or help",
 		async handler(raw, ctx) {
 			const parts = raw.trim().split(/\s+/);
 			const [action, duration] = parts;
@@ -836,20 +843,34 @@ export function run0Extension(
 					const left = remaining();
 					ctx.ui.notify(poisonError ? "run0 · Unavailable until Pi restarts" : pending ? "run0 · Request in progress" :
 						left ? `run0 · Session approved · up to ${Math.ceil(left / 1000)}s left; polkit may expire sooner` : "run0 · Locked", "info");
-				} else if (action === "unlock" && parts.length <= 2) {
-					const minutes = duration === undefined ? defaultMinutes : validMinutes(duration);
+				} else if ((action === "unlock" && parts.length <= 2) || (action === "reauth" && parts.length === 1)) {
 					if (expiring) await waitForExpiry(expiring);
-					if (remaining()) throw new Error("Already unlocked; /sudo lock before opening another window");
-					const req = request(ctx);
+					const reauth = action === "reauth";
+					const previous = reauth ? consent : undefined;
+					const left = remaining();
+					if (reauth && (!previous || !left)) throw new Error("Locked; use /sudo unlock first");
+					if (!reauth && left) throw new Error("Already unlocked; /sudo lock before opening another window");
+					const minutes = reauth ? Math.ceil(left / 60_000) : duration === undefined ? defaultMinutes : validMinutes(duration);
+					let req: ReturnType<typeof request>;
+					try { req = request(ctx); }
+					catch (error) {
+						// Fail closed on host/TTY loss without revoking another active request.
+						if (previous && !pending && !closing) await dispose();
+						throw error;
+					}
 					try {
+						// Drop the old PTY and admission before any confirmation. Only the
+						// original deadlines and explicit/implicit policy may survive.
 						if (shell) await dispose();
 						req.checkCancellation();
-						const window = await req.approve(minutes, true);
+						if (previous && !remaining(previous)) throw new Error("run0 session approval expired; request again");
+						const window = await req.approve(minutes, previous?.explicit ?? true, [], previous);
 						req.phase("waiting for idle");
 						await waitForIdleOrRevoked(() => ctx.waitForIdle(), req.abort.signal);
 						await req.openApproved(window);
 						req.checkCancellation();
-						ctx.ui.notify(`run0 · Approved for up to ${minutes} min. Polkit may need reauthentication sooner.`, "info");
+						ctx.ui.notify(reauth ? "run0 · Reauthenticated. Original deadline unchanged." :
+							`run0 · Approved for up to ${minutes} min. Polkit may need reauthentication sooner.`, "info");
 					} catch (error) {
 						await dispose();
 						throw error;
@@ -857,8 +878,8 @@ export function run0Extension(
 						req.finish();
 					}
 				} else if ((action === "" || action === "help") && parts.length === 1) {
-					ctx.ui.notify("run0 · /sudo unlock [1–180 minutes] (default 5) | /sudo status | /sudo lock. Without explicit unlock, the first sudo_exec asks for a five-minute window.", "info");
-				} else throw new Error("Usage: /sudo unlock [minutes] | /sudo status | /sudo lock");
+					ctx.ui.notify("run0 · /sudo unlock [1–180 minutes] (default 5) | /sudo reauth (no extension) | /sudo status | /sudo lock. Without explicit unlock, the first sudo_exec asks for a five-minute window.", "info");
+				} else throw new Error("Usage: /sudo unlock [minutes] | /sudo reauth | /sudo status | /sudo lock");
 			} catch (error) {
 				ctx.ui.notify(boundedError(safeText(`run0 · ${String(error)}`)), "warning");
 			}

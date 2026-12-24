@@ -2050,13 +2050,13 @@ test("run0 never executes without a successful noninteractive check after authen
 	const fake = fakeRun0();
 	const f = fixture({ run0: () => {
 		const shell = fake.open();
-		return { ...shell, async run(request) {
+		return { ...shell, authPtyMarginMs: -42, async run(request) {
 			const result = await shell.run(request);
 			if (request.interactive) fake.expire();
 			return result;
 		} };
 	}, approvalKeys: ["2"] });
-	await expect(f.exec()).rejects.toThrow("run0 -v succeeded but -n -v failed");
+	await expect(f.exec()).rejects.toThrow(/run0 -v succeeded but -n -v failed.*exit 1;.*-42ms.*command not run/);
 	expect(fake.calls.map(call => call.args)).toEqual([["-n", "-v"], ["-v"], ["-n", "-v"]]);
 	expect(fake.closes).toBe(1);
 });
@@ -2318,5 +2318,68 @@ test("run0 lock revokes requests already waiting for idle expiry cleanup", async
 	expect(String(await result)).toContain("cancelled by lock");
 	expect(f.events.filter(event => event === "confirm")).toHaveLength(1);
 	expect(fake.opens).toBe(1);
+	await f.shutdown();
+});
+
+test("run0 reauth rotates the shell without extending the original approval", async () => {
+	const fake = fakeRun0();
+	const time = fakeClock();
+	const f = fixture({ run0: fake.open, clock: time.scheduler, approvalKeys: ["2"] });
+	await f.command("reauth");
+	expect(f.messages.at(-1)).toContain("Locked");
+	await f.command("unlock 1");
+	time.advance(20_000);
+	await f.command("reauth 60");
+	expect(f.messages.at(-1)).toContain("Usage");
+	await f.command("reauth");
+	expect(f.warnings.at(-1)).toContain("no extension");
+	expect(fake.opens).toBe(2);
+	expect(fake.closes).toBe(1);
+	expect(fake.calls.map(call => call.args)).toEqual([
+		["-n", "-v"], ["-v"], ["-n", "-v"], ["-n", "-v"], ["-v"], ["-n", "-v"],
+	]);
+	expect(f.statuses.at(-1)?.text).toContain("0:40");
+	time.advance(40_000);
+	await f.command("status");
+	expect(f.messages.at(-1)).toBe("run0 · Locked");
+	await f.shutdown();
+});
+
+test("run0 reauth revokes before prompting and fails closed on denial, expiry or host loss", async () => {
+	for (const reason of ["deny", "expire", "host"]) {
+		const fake = fakeRun0();
+		const time = fakeClock();
+		let reauth = false;
+		const f = fixture({ run0: fake.open, clock: time.scheduler,
+			host: () => { if (reauth && reason === "host") throw new Error("unsupported"); },
+			confirm: async () => {
+				if (!reauth) return true;
+				expect(fake.closes).toBe(1);
+				if (reason === "expire") time.advance(60_000);
+				return reason !== "deny";
+			},
+		});
+		await f.command("unlock 1");
+		reauth = true;
+		await f.command("reauth");
+		expect(fake.opens).toBe(1);
+		expect(fake.closes).toBe(1);
+		await f.command("status");
+		expect(f.messages.at(-1)).toBe("run0 · Locked");
+		await f.shutdown();
+	}
+});
+
+test("run0 reauth does not promote implicit approval to automatic refresh", async () => {
+	const fake = fakeRun0();
+	let allow = true;
+	const f = fixture({ run0: fake.open, confirm: async () => allow });
+	await f.exec();
+	await f.command("reauth");
+	expect(fake.opens).toBe(2);
+	fake.expire();
+	allow = false;
+	await expect(f.exec()).rejects.toThrow("declined");
+	expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(1);
 	await f.shutdown();
 });

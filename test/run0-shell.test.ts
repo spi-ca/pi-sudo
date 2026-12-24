@@ -50,7 +50,7 @@ with shell() as first, shell() as next_session:
 
 test.skipIf(!linuxUser)("authentication reads only from the real terminal bridge and Ctrl+C closes the worker", () => {
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
-import fcntl, json, os, pty, select, subprocess, sys, termios, time, tty
+import fcntl, json, os, pty, select, subprocess, sys, termios, tty
 
 master, slave = pty.openpty()
 master = fcntl.fcntl(master, fcntl.F_DUPFD_CLOEXEC, 10)
@@ -64,7 +64,7 @@ worker = subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subpr
 
 def start():
     probe = """import os
-assert os.environ['SYSTEMD_POLKIT_AGENT_FALLBACK'] == '0'
+assert os.environ['SYSTEMD_POLKIT_AGENT_FALLBACK'] == '1'
 fields = open('/proc/self/stat').read().rsplit(')', 1)[1].split()
 start = int(fields[19]) / os.sysconf('SC_CLK_TCK')
 boot = next(int(line.split()[1]) for line in open('/proc/stat') if line.startswith('btime '))
@@ -85,17 +85,15 @@ def read_tty(until, timeout=2):
     return output
 
 try:
-    before = time.monotonic()
-    start()
-    read_tty(b'preparing terminal')
     os.write(master, b'early\n')
-    read_tty(b'fixture prompt:', 8)
-    assert time.monotonic() - before >= 4.8
+    start()
+    read_tty(b'fixture prompt:', 3)
     os.write(master, b'fake-input\n')
     assert b'tty-only:fake-input' in read_tty(b'tty-only:fake-input')
-    assert json.loads(worker.stdout.readline()) == {'code': 0}
+    frame = json.loads(worker.stdout.readline())
+    assert frame.pop('ptyMarginMs') >= 0 and frame == {'code': 0}
     assert termios.tcgetattr(4) == original
-    # The override belongs to the interactive child only, not subsequent probes or commands.
+    # No mode overrides the agent preference.
     for mode in ('check', 'exec'):
         argv = [sys.executable, '-c', "import os; assert os.environ['SYSTEMD_POLKIT_AGENT_FALLBACK'] == '1'"]
         worker.stdin.write(json.dumps(dict(argv=argv, mode=mode)).encode() + b'\n')
@@ -106,13 +104,6 @@ try:
     os.write(master, b'\x03')
     assert worker.wait(timeout=2) == 130
     assert worker.stdout.read() == b'' and termios.tcgetattr(4) == original
-    # Raw Ctrl+C must also cancel before the authentication client starts.
-    worker = subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, pass_fds=(3,4))
-    start()
-    read_tty(b'preparing terminal')
-    os.write(master, b'\x03')
-    assert worker.wait(timeout=2) == 130 and worker.stdout.read() == b''
 finally:
     if worker.poll() is None:
         worker.terminate()
@@ -155,9 +146,10 @@ with subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subproces
     argv = [sys.executable, '-c', 'import os; os.write(1, b"x" * 2_000_000)']
     worker.stdin.write(json.dumps(dict(argv=argv, mode='auth')).encode() + b'\n')
     worker.stdin.flush()
-    assert select.select([master], [], [], 2)[0]
-    assert b'preparing terminal' in os.read(master, 4096)
-    assert select.select([master], [], [], 8)[0]
+    while True:
+        assert select.select([master], [], [], 3)[0]
+        if b'x' in os.read(master, 4096):
+            break
     # Leave the real terminal output unread and stop the bridge.
     worker.stdin.close()
     assert worker.wait(timeout=2) == 130 and worker.stdout.read() == b''
@@ -175,7 +167,7 @@ process.stdin.setRawMode(true);
 const shell = openRun0Shell();
 try {
 	const result = await shell.run({ executable: "/usr/bin/run0", args: ["--version"], interactive: true, timeoutMs: 8500 });
-	if (result.code !== 0 || result.stdout || result.stderr) throw new Error("invalid terminal handoff");
+	if (result.code !== 0 || result.stdout || result.stderr || !Number.isInteger(shell.authPtyMarginMs)) throw new Error("invalid terminal handoff");
 	console.log("terminal-handoff-ok");
 } finally {
 	await shell.close();
@@ -197,6 +189,10 @@ test.skipIf(!linuxUser)("run0 preparation honors Ctrl+C with blocked output and 
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
 import os, runpy, sys, time
 bridge = runpy.run_path(sys.argv[1])
+delay = bridge['auth_delay']
+assert delay(None, 100, 100) == delay(99, 100, 100) == 0
+assert abs(delay(100.737676, 100, 100) - 0.747676) < 1e-8
+assert delay(105, 100, 100) == 1.1
 control, keep = os.pipe()
 os.dup2(control, 0)
 reader, writer = os.pipe()
@@ -215,6 +211,39 @@ for delay in (5, 0):
         continue
     raise AssertionError('Ctrl+C lost')
 `, helper], { encoding: "utf8", timeout: 2500 });
+	expect(result.error).toBeUndefined();
+	expect(result.stderr).toBe("");
+	expect(result.status).toBe(0);
+});
+
+test.skipIf(!linuxUser)("run0 cancels when GUI success races with queued raw Ctrl+C", () => {
+	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
+import fcntl, os, pty, runpy, subprocess, sys, tty
+bridge = runpy.run_path(sys.argv[1])
+master, slave = pty.openpty()
+master = fcntl.fcntl(master, fcntl.F_DUPFD_CLOEXEC, 10)
+tty.setraw(slave)
+os.dup2(slave, 3)
+os.dup2(slave, 4)
+control, keep = os.pipe()
+os.dup2(control, 0)
+inner, terminal = pty.openpty()
+bridge['run'].__globals__['auth_delay'] = lambda *args: 0
+# Queue cancellation after select has returned but before the bridge sees success.
+original = subprocess.Popen.poll
+def poll(self):
+    code = original(self)
+    if code == 0:
+        os.write(master, b'early\x03')
+    return code
+subprocess.Popen.poll = poll
+try:
+    bridge['run']([sys.executable, '-c', 'pass'], 'auth', inner, terminal)
+except bridge['Closed']:
+    pass
+else:
+    raise AssertionError('GUI completion swallowed cancellation')
+`, helper], { encoding: "utf8", timeout: 3000 });
 	expect(result.error).toBeUndefined();
 	expect(result.stderr).toBe("");
 	expect(result.status).toBe(0);

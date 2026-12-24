@@ -26,6 +26,7 @@ function systemIdentity(path: string): string {
 }
 
 export interface Run0Shell {
+	readonly authPtyMarginMs?: number;
 	run: Runner;
 	close(): Promise<void>;
 }
@@ -57,6 +58,7 @@ export function openRun0Shell(): Run0Shell {
 	let closing: Promise<void> | undefined;
 	let exited = false;
 	let authInTerminal = false;
+	let authPtyMarginMs: number | undefined;
 	function flushAfterTermination(): Error | undefined {
 		if (!authInTerminal) return;
 		authInTerminal = false;
@@ -140,6 +142,7 @@ export function openRun0Shell(): Run0Shell {
 					try {
 						const frame = JSON.parse(line);
 						if (Number.isInteger(frame.code)) {
+							if (mode === "auth") authPtyMarginMs = Number.isSafeInteger(frame.ptyMarginMs) ? frame.ptyMarginMs : undefined;
 							authInTerminal = false; // The worker flushes before reporting an exit code.
 							finish(frame.code < 0 ? null : frame.code);
 						} else if (mode === "exec" && typeof frame.data === "string" && frame.data.length <= 10924) {
@@ -170,5 +173,5 @@ export function openRun0Shell(): Run0Shell {
 			}
 		});
 	};
-	return { run, close };
+	return { run, close, get authPtyMarginMs() { return authPtyMarginMs; } };
 }
