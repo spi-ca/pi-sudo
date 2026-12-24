@@ -39,6 +39,29 @@ def write_all(fd, data):
             continue
 
 
+def prepare_auth(real_input, real_output, deadline):
+    notice = b"run0: preparing terminal (up to 5s, Ctrl+C to cancel)...\r\n"
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        # Once the deadline passes, drain queued input without flushing away
+        # Ctrl+C. A blocked notice must never hold up cancellation or dispatch.
+        outputs = [real_output] if remaining and notice else []
+        readable, writable, _ = select.select([0, real_input], outputs, [], remaining)
+        if 0 in readable:
+            raise Closed()
+        if real_input in readable:
+            data = os.read(real_input, 8192)
+            if not data or b"\x03" in data:
+                raise Closed()
+        elif not remaining:
+            return
+        if writable:
+            try:
+                notice = notice[os.write(real_output, notice):]
+            except BlockingIOError:
+                continue
+
+
 def run(argv, mode, master, slave, auth_not_before):
     # Real terminal descriptors are never inherited by run0. Only this bridge
     # sees authentication input, and neither auth stream uses the JSON channel.
@@ -48,10 +71,6 @@ def run(argv, mode, master, slave, auth_not_before):
     try:
         check_control()
         if auth:
-            # polkit 127/128 compares devpts ctime to the requester's start
-            # rounded to jiffies using a whole-second kernel boot time.
-            if select.select([0], [], [], max(0, auth_not_before - time.monotonic()))[0]:
-                raise Closed()
             # Reopen instead of mutating O_NONBLOCK on Pi's shared descriptors.
             flags = os.O_NOCTTY | os.O_NONBLOCK
             real_input = os.open(os.ttyname(3), os.O_RDONLY | flags)
@@ -61,7 +80,7 @@ def run(argv, mode, master, slave, auth_not_before):
             winsize = fcntl.ioctl(real_output, termios.TIOCGWINSZ, bytes(8))
             fcntl.ioctl(slave, termios.TIOCSWINSZ, winsize)
             termios.tcflush(slave, termios.TCIOFLUSH)
-            termios.tcflush(real_input, termios.TCIFLUSH)
+            prepare_auth(real_input, real_output, auth_not_before)
         check_control()
         child = subprocess.Popen(
             # systemd 263+: prefer this PTY over the desktop session agent when
@@ -140,7 +159,10 @@ def main():
     attrs = termios.tcgetattr(slave)
     attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ISIG)
     termios.tcsetattr(slave, termios.TCSAFLUSH, attrs)
-    auth_not_before = time.monotonic() + 1.1
+    # polkit 127/128 compares devpts ctime with process start against a cached
+    # boot time. 1.1s was insufficient on a polkit 128 host. Age this PTY once,
+    # not each probe or reauthentication; the parent still enforces consent.
+    auth_not_before = time.monotonic() + 5.0
     try:
         for line in sys.stdin.buffer:
             request = json.loads(line)

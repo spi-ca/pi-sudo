@@ -50,7 +50,7 @@ with shell() as first, shell() as next_session:
 
 test.skipIf(!linuxUser)("authentication reads only from the real terminal bridge and Ctrl+C closes the worker", () => {
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
-import fcntl, json, os, pty, select, subprocess, sys, termios, tty
+import fcntl, json, os, pty, select, subprocess, sys, termios, time, tty
 
 master, slave = pty.openpty()
 master = fcntl.fcntl(master, fcntl.F_DUPFD_CLOEXEC, 10)
@@ -77,16 +77,20 @@ print('tty-only:' + v, flush=True)
     worker.stdin.write(json.dumps(dict(argv=argv, mode='auth')).encode() + b'\n')
     worker.stdin.flush()
 
-def read_tty(until):
+def read_tty(until, timeout=2):
     output = b''
     while until not in output:
-        assert select.select([master], [], [], 2)[0], output
+        assert select.select([master], [], [], timeout)[0], output
         output += os.read(master, 4096)
     return output
 
 try:
+    before = time.monotonic()
     start()
-    read_tty(b'fixture prompt:')
+    read_tty(b'preparing terminal')
+    os.write(master, b'early\n')
+    read_tty(b'fixture prompt:', 8)
+    assert time.monotonic() - before >= 4.8
     os.write(master, b'fake-input\n')
     assert b'tty-only:fake-input' in read_tty(b'tty-only:fake-input')
     assert json.loads(worker.stdout.readline()) == {'code': 0}
@@ -102,15 +106,22 @@ try:
     os.write(master, b'\x03')
     assert worker.wait(timeout=2) == 130
     assert worker.stdout.read() == b'' and termios.tcgetattr(4) == original
+    # Raw Ctrl+C must also cancel before the authentication client starts.
+    worker = subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, pass_fds=(3,4))
+    start()
+    read_tty(b'preparing terminal')
+    os.write(master, b'\x03')
+    assert worker.wait(timeout=2) == 130 and worker.stdout.read() == b''
 finally:
     if worker.poll() is None:
         worker.terminate()
         worker.wait(timeout=2)
-`, helper], { encoding: "utf8", timeout: 7000 });
+`, helper], { encoding: "utf8", timeout: 12000 });
 	expect(result.error).toBeUndefined();
 	expect(result.stderr).toBe("");
 	expect(result.status).toBe(0);
-});
+}, 14000);
 
 test.skipIf(!linuxUser)("run0 shell drops a queued request if cancellation EOF is already observable", () => {
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
@@ -145,14 +156,16 @@ with subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subproces
     worker.stdin.write(json.dumps(dict(argv=argv, mode='auth')).encode() + b'\n')
     worker.stdin.flush()
     assert select.select([master], [], [], 2)[0]
+    assert b'preparing terminal' in os.read(master, 4096)
+    assert select.select([master], [], [], 8)[0]
     # Leave the real terminal output unread and stop the bridge.
     worker.stdin.close()
     assert worker.wait(timeout=2) == 130 and worker.stdout.read() == b''
-`, helper], { encoding: "utf8", timeout: 5000 });
+`, helper], { encoding: "utf8", timeout: 11000 });
 	expect(result.error).toBeUndefined();
 	expect(result.stderr).toBe("");
 	expect(result.status).toBe(0);
-});
+}, 13000);
 
 test.skipIf(!linuxUser || !existsSync("/usr/bin/run0") || !existsSync("/usr/bin/script"))(
 	"production transport maps stdin to a controlling terminal under Bun without password capture", () => {
@@ -161,7 +174,7 @@ import { openRun0Shell } from "./src/run0-process.ts";
 process.stdin.setRawMode(true);
 const shell = openRun0Shell();
 try {
-	const result = await shell.run({ executable: "/usr/bin/run0", args: ["--version"], interactive: true, timeoutMs: 5000 });
+	const result = await shell.run({ executable: "/usr/bin/run0", args: ["--version"], interactive: true, timeoutMs: 8500 });
 	if (result.code !== 0 || result.stdout || result.stderr) throw new Error("invalid terminal handoff");
 	console.log("terminal-handoff-ok");
 } finally {
@@ -179,3 +192,30 @@ try {
 		expect(result.stdout).toContain("terminal-handoff-ok");
 	}, 12000,
 );
+
+test.skipIf(!linuxUser)("run0 preparation honors Ctrl+C with blocked output and at the dispatch boundary", () => {
+	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
+import os, runpy, sys, time
+bridge = runpy.run_path(sys.argv[1])
+control, keep = os.pipe()
+os.dup2(control, 0)
+reader, writer = os.pipe()
+sink, output = os.pipe()
+os.set_blocking(output, False)
+try:
+    while True:
+        os.write(output, b'x' * 4096)
+except BlockingIOError:
+    pass
+for delay in (5, 0):
+    os.write(writer, b'early\x03')
+    try:
+        bridge['prepare_auth'](reader, output, time.monotonic() + delay)
+    except bridge['Closed']:
+        continue
+    raise AssertionError('Ctrl+C lost')
+`, helper], { encoding: "utf8", timeout: 2500 });
+	expect(result.error).toBeUndefined();
+	expect(result.stderr).toBe("");
+	expect(result.status).toBe(0);
+});
