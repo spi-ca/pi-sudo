@@ -64,7 +64,10 @@ def run(argv, mode, master, slave, auth_not_before):
             termios.tcflush(real_input, termios.TCIFLUSH)
         check_control()
         child = subprocess.Popen(
-            argv, stdin=slave if auth else subprocess.DEVNULL,
+            # systemd 263+: prefer this PTY over the desktop session agent when
+            # logind cannot associate the multiplexed shell with a login session.
+            argv, env={**os.environ, "SYSTEMD_POLKIT_AGENT_FALLBACK": "0"} if auth else None,
+            stdin=slave if auth else subprocess.DEVNULL,
             stdout=slave if auth else subprocess.PIPE,
             stderr=slave if auth else subprocess.PIPE,
         )
