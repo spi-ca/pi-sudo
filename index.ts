@@ -763,11 +763,12 @@ export function run0Extension(
 		};
 		const invoke = (session: Run0Shell, args: string[], timeoutMs: number, options: Partial<Parameters<Runner>[0]> = {}) =>
 			session.run({ ...options, executable: "/usr/bin/run0", args, timeoutMs, signal: abort.signal });
-		const checkAuth = async (session: Run0Shell) => {
+		const checkAuth = async (session: Run0Shell, stage: "initial" | "post-auth" = "initial") => {
 			phase("checking authentication");
 			const probe = await invoke(session, ["-n", "-v"], 5000);
 			checkCancellation();
-			if (probe.cancelled || probe.timedOut || probe.code === null)
+			if (probe.timedOut) throw new Error(`run0 -n -v ${stage} verification timed out; command not run`);
+			if (probe.cancelled || probe.code === null)
 				throw new Error("run0 authentication check interrupted");
 			return probe.code === 0;
 		};
@@ -780,10 +781,11 @@ export function run0Extension(
 				return invoke(session, ["-v"], Math.min(120_000, budget), { interactive: true });
 			}, cancel);
 			checkCancellation();
-			if (auth.code !== 0 || auth.cancelled || auth.timedOut)
+			if (auth.timedOut) throw new Error("run0 -v interactive authentication timed out; command not run");
+			if (auth.code !== 0 || auth.cancelled)
 				throw new Error("run0 authentication cancelled or failed; command not run");
-			if (!await checkAuth(session))
-				throw new Error("polkit did not retain authentication for this run0 terminal; command not run");
+			if (!await checkAuth(session, "post-auth"))
+				throw new Error("run0 -v succeeded but -n -v failed on the same terminal; check polkit session and authentication retention; command not run");
 		};
 		const approve = async (minutes: number, explicit: boolean, details: string[] = []) => {
 			phase("approval");

@@ -2030,6 +2030,22 @@ test("run0 rejects non-TUI requests without opening a shell", async () => {
 	expect(fake.opens).toBe(0);
 });
 
+test("run0 distinguishes initial check, interactive and post-auth timeouts without executing", async () => {
+	for (const [step, reason] of [[1, "initial verification"], [2, "interactive authentication"], [3, "post-auth verification"]] as const) {
+		const fake = fakeRun0();
+		const f = fixture({ run0: () => {
+			const shell = fake.open();
+			return { ...shell, async run(request) {
+				const result = await shell.run(request);
+				return fake.calls.length === step ? { ...result, timedOut: true, cancelled: true, code: null } : result;
+			} };
+		}, approvalKeys: ["2"] });
+		await expect(f.exec()).rejects.toThrow(`${reason} timed out`);
+		expect(fake.calls).toHaveLength(step);
+		expect(fake.closes).toBe(1);
+	}
+});
+
 test("run0 never executes without a successful noninteractive check after authentication", async () => {
 	const fake = fakeRun0();
 	const f = fixture({ run0: () => {
@@ -2040,7 +2056,7 @@ test("run0 never executes without a successful noninteractive check after authen
 			return result;
 		} };
 	}, approvalKeys: ["2"] });
-	await expect(f.exec()).rejects.toThrow("polkit did not retain authentication");
+	await expect(f.exec()).rejects.toThrow("run0 -v succeeded but -n -v failed");
 	expect(fake.calls.map(call => call.args)).toEqual([["-n", "-v"], ["-v"], ["-n", "-v"]]);
 	expect(fake.closes).toBe(1);
 });

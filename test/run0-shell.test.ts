@@ -59,10 +59,12 @@ original = termios.tcgetattr(slave)
 os.dup2(slave, 3)
 os.dup2(slave, 4)
 worker = subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, pass_fds=(3,4))
+                          stdout=subprocess.PIPE, pass_fds=(3,4),
+                          env={**os.environ, 'SYSTEMD_POLKIT_AGENT_FALLBACK': '1'})
 
 def start():
     probe = """import os
+assert os.environ['SYSTEMD_POLKIT_AGENT_FALLBACK'] == '0'
 fields = open('/proc/self/stat').read().rsplit(')', 1)[1].split()
 start = int(fields[19]) / os.sysconf('SC_CLK_TCK')
 boot = next(int(line.split()[1]) for line in open('/proc/stat') if line.startswith('btime '))
@@ -89,6 +91,12 @@ try:
     assert b'tty-only:fake-input' in read_tty(b'tty-only:fake-input')
     assert json.loads(worker.stdout.readline()) == {'code': 0}
     assert termios.tcgetattr(4) == original
+    # The override belongs to the interactive child only, not subsequent probes or commands.
+    for mode in ('check', 'exec'):
+        argv = [sys.executable, '-c', "import os; assert os.environ['SYSTEMD_POLKIT_AGENT_FALLBACK'] == '1'"]
+        worker.stdin.write(json.dumps(dict(argv=argv, mode=mode)).encode() + b'\n')
+        worker.stdin.flush()
+        assert json.loads(worker.stdout.readline()) == {'code': 0}
     start()
     read_tty(b'fixture prompt:')
     os.write(master, b'\x03')
