@@ -39,8 +39,35 @@ def write_all(fd, data):
             continue
 
 
+def pty_threshold(slave):
+    # Match polkit 127/128's whole-second boot epoch and /proc start ticks.
+    # Its cached epoch may differ after a clock change; this is not authority.
+    try:
+        with open("/proc/stat", encoding="ascii") as stat:
+            boot = next(int(line.split()[1]) for line in stat if line.startswith("btime "))
+        return os.fstat(slave).st_ctime - boot
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+
+
+def auth_delay(threshold, uptime, ticks):
+    if threshold is None:
+        return 0.0
+    # Allow one tick for rounding; never chase clock jumps indefinitely.
+    return min(1.1, max(0.0, threshold + 1 / ticks - uptime))
+
+
+def start_time(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat:
+            ticks = int(stat.read().rsplit(b")", 1)[1].split()[19])
+        return ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def prepare_auth(real_input, real_output, deadline):
-    notice = b"run0: preparing terminal (up to 5s, Ctrl+C to cancel)...\r\n"
+    notice = b"run0: preparing terminal (Ctrl+C to cancel)...\r\n"
     while True:
         remaining = max(0, deadline - time.monotonic())
         # Once the deadline passes, drain queued input without flushing away
@@ -62,12 +89,13 @@ def prepare_auth(real_input, real_output, deadline):
                 continue
 
 
-def run(argv, mode, master, slave, auth_not_before):
+def run(argv, mode, master, slave):
     # Real terminal descriptors are never inherited by run0. Only this bridge
     # sees authentication input, and neither auth stream uses the JSON channel.
     auth = mode == "auth"
     real_input = real_output = None
     child = None
+    code = None
     try:
         check_control()
         if auth:
@@ -80,16 +108,17 @@ def run(argv, mode, master, slave, auth_not_before):
             winsize = fcntl.ioctl(real_output, termios.TIOCGWINSZ, bytes(8))
             fcntl.ioctl(slave, termios.TIOCSWINSZ, winsize)
             termios.tcflush(slave, termios.TCIOFLUSH)
-            prepare_auth(real_input, real_output, auth_not_before)
+            delay = auth_delay(pty_threshold(slave), time.clock_gettime(time.CLOCK_BOOTTIME),
+                               os.sysconf("SC_CLK_TCK"))
+            prepare_auth(real_input, real_output, time.monotonic() + delay)
         check_control()
         child = subprocess.Popen(
-            # systemd 263+: prefer this PTY over the desktop session agent when
-            # logind cannot associate the multiplexed shell with a login session.
-            argv, env={**os.environ, "SYSTEMD_POLKIT_AGENT_FALLBACK": "0"} if auth else None,
+            argv,  # Let systemd choose the desktop or terminal agent.
             stdin=slave if auth else subprocess.DEVNULL,
             stdout=slave if auth else subprocess.PIPE,
             stderr=slave if auth else subprocess.PIPE,
         )
+        started = start_time(child.pid) if auth else None
         with selectors.DefaultSelector() as ready:
             ready.register(0, selectors.EVENT_READ, "control")
             ready.register(master, selectors.EVENT_READ, "pty")
@@ -105,8 +134,6 @@ def run(argv, mode, master, slave, auth_not_before):
                     raise Closed()
                 code = child.poll()
                 for key, _ in events:
-                    if code is not None and key.data == "input":
-                        continue
                     try:
                         data = os.read(key.fd, 8192)
                     except BlockingIOError:
@@ -114,7 +141,8 @@ def run(argv, mode, master, slave, auth_not_before):
                     if key.data == "input":
                         if not data or b"\x03" in data:
                             raise Closed()
-                        write_all(master, data)
+                        if code is None:
+                            write_all(master, data)
                     elif key.data == "pty":
                         if auth:
                             write_all(real_output, data)
@@ -124,7 +152,12 @@ def run(argv, mode, master, slave, auth_not_before):
                         send(stream=key.data, data=base64.b64encode(data).decode("ascii"))
                 # Wait for both output pipes to close; the parent bounds the wait.
                 if code is not None and (auth or len(ready.get_map()) == 2):
-                    return code
+                    timing = {}
+                    if started is not None:
+                        threshold = pty_threshold(slave)
+                        if threshold is not None:
+                            timing["ptyMarginMs"] = round((started - threshold) * 1000)
+                    return code, timing
     finally:
         try:
             if child is not None:
@@ -141,8 +174,13 @@ def run(argv, mode, master, slave, auth_not_before):
         finally:
             try:
                 if real_input is not None:
-                    termios.tcflush(real_input, termios.TCIFLUSH)
                     termios.tcflush(slave, termios.TCIOFLUSH)
+                    if code == 0:
+                        # GUI approval and a raw Ctrl+C can arrive together. Drain
+                        # typeahead with cancellation priority before reporting success.
+                        prepare_auth(real_input, real_output, 0)
+                    else:
+                        termios.tcflush(real_input, termios.TCIFLUSH)
             finally:
                 for fd in (real_input, real_output):
                     if fd is not None:
@@ -159,15 +197,11 @@ def main():
     attrs = termios.tcgetattr(slave)
     attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ISIG)
     termios.tcsetattr(slave, termios.TCSAFLUSH, attrs)
-    # polkit 127/128 compares devpts ctime with process start against a cached
-    # boot time. 1.1s was insufficient on a polkit 128 host. Age this PTY once,
-    # not each probe or reauthentication; the parent still enforces consent.
-    auth_not_before = time.monotonic() + 5.0
     try:
         for line in sys.stdin.buffer:
             request = json.loads(line)
-            code = run(request["argv"], request["mode"], master, slave, auth_not_before)
-            send(code=code)
+            code, timing = run(request["argv"], request["mode"], master, slave)
+            send(code=code, **timing)
     except Closed:
         # EOF during a request or Ctrl+C at the real terminal: do not reuse this PTY.
         return 130

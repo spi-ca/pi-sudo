@@ -24,9 +24,9 @@ pi -e /absolute/path/to/pi-sudo/index.ts
 
 ### Linux: sudo가 없을 때 run0
 
-관리자 명령이 필요하면 모델에 `sudo_exec`를 요청하세요. 예를 들어 `{"executable":"/usr/bin/id","args":["-u"]}`입니다. 별도의 `/sudo unlock`은 필요하지 않습니다. 승인 화면에서 숫자 `2`는 즉시 승인하고, `1` 또는 기본값에서 Enter는 거절합니다. 인증이 필요하면 터미널의 polkit 프롬프트에 직접 입력하세요. 같은 Pi 세션에서 승인과 polkit 인증이 모두 유효한 동안에는 후속 호출에 승인창도 비밀번호 프롬프트도 뜨지 않습니다. 예를 들어 `/sudo unlock 60`은 최대 60분짜리 Pi 승인입니다. 그 안에 polkit 인증만 만료되면 비밀번호를 다시 입력하되 Pi 승인 기한은 연장하지 않습니다.
+관리자 명령이 필요하면 모델에 `sudo_exec`를 요청하세요. 예를 들어 `{"executable":"/usr/bin/id","args":["-u"]}`입니다. 별도의 `/sudo unlock`은 필요하지 않습니다. 승인 화면에서 숫자 `2`는 즉시 승인하고, `1` 또는 기본값에서 Enter는 거절합니다. 인증이 필요하면 시스템이 선택한 polkit 창 또는 터미널 프롬프트에서 인증하세요. 같은 Pi 세션에서 승인과 polkit 인증이 모두 유효한 동안에는 후속 호출에 승인창도 비밀번호 프롬프트도 뜨지 않습니다. 예를 들어 `/sudo unlock 60`은 최대 60분짜리 Pi 승인입니다. 그 안에 polkit 인증만 만료되면 비밀번호를 다시 입력하되 Pi 승인 기한은 연장하지 않습니다.
 
-일반 사용자로 실행한 Pi TUI, 실제 터미널, `/usr/bin/run0`(systemd 262 이상), `/usr/bin/python3`, 현재 세션에서 임시 인증을 허용하는 polkit 및 지원 시스템 버스가 필요합니다. 인증 실패나 오류가 발생해도 다른 백엔드로 전환하지 않습니다. `/sudo status`는 현재 상태를, `/sudo lock`은 전용 터미널 종료를 제공합니다. 자세한 요구 사항과 수동 검증은 [사용 방법](docs/usage.md)과 [개발과 검증](docs/development.md#linux-run0-수동-인수-테스트)을 참고하세요.
+일반 사용자로 실행한 Pi TUI, 실제 터미널, `/usr/bin/run0`(systemd 262 이상), `/usr/bin/python3`, 현재 세션에서 임시 인증을 허용하는 polkit 및 지원 시스템 버스가 필요합니다. 인증 실패나 오류가 발생해도 다른 백엔드로 전환하지 않습니다. `/sudo status`로 상태를 확인하고 `/sudo reauth`로 기한 연장 없이 전용 터미널을 교체해 인증을 다시 확인합니다. `/sudo lock`은 전용 터미널을 닫습니다. 자세한 요구 사항과 수동 검증은 [사용 방법](docs/usage.md)과 [개발과 검증](docs/development.md#linux-run0-수동-인수-테스트)을 참고하세요.
 
 ### sudo 기본 백엔드
 
