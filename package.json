@@ -1,6 +1,6 @@
 {
 	"name": "pi-sudo",
-	"version": "2026.1225.1",
+	"version": "2026.1226.1",
 	"private": true,
 	"type": "module",
 	"engines": {

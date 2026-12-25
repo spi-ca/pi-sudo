@@ -438,8 +438,7 @@ export function sudoExtension(
 										}
 									})();
 									return { render: () => [], invalidate: () => {} };
-								},
-							);
+								}, { blocked: { kind: "auth", message: "Waiting for authentication" } });
 							if (error) throw error;
 						}
 						if (access.remainingMs() > 0) {
@@ -645,7 +644,7 @@ async function authenticateOnTerminal(ctx: Pick<ExtensionToolContext, "ui">, aut
 			}
 		})().then(done, error => done({ error }));
 		return { render: () => [], invalidate: () => {} };
-	});
+	}, { blocked: { kind: "auth", message: "Waiting for authentication" } });
 	if ("error" in result) throw result.error;
 	return result.outcome;
 }
