@@ -474,7 +474,7 @@ export function sudoExtension(
 		},
 	});
 
-	const callRenderer = registerExecTool(pi, "Execute one absolute executable with argv under an explicitly user-unlocked sudo window. Use sudo_exec, not ordinary bash: the grant and OS cache are separate. No shell, no password parameters. 60s timeout; a completed nonzero exit is a tool error but does not revoke the grant; cancellation, timeout and transport failure do.",
+	const callRenderer = registerExecTool(pi, "Run one absolute executable with argv during a user-unlocked sudo window. Use sudo_exec, not bash; grant and OS cache differ. No shell or password parameters. 60s timeout. Completed nonzero exit is a tool error and preserves the grant; cancellation, timeout, or transport failure revokes it.",
 		async (params, ctx, signal, onOutput) => {
 			if (!closed) ui = ctx.ui;
 			try {
