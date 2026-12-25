@@ -26,9 +26,9 @@ jobs:
           - name: Locked baseline
             selected: false
             graph: '{"@earendil-works/pi-agent-core":"1.5.1","@earendil-works/pi-ai":"1.5.1","@earendil-works/pi-codemode":"1.5.1","@earendil-works/pi-coding-agent":"1.5.1","@earendil-works/pi-mcp":"1.5.1","@earendil-works/pi-schema":"1.5.1","@earendil-works/pi-telemetry":"1.5.1","@earendil-works/pi-tui":"1.5.1"}'
-          - name: Pi 1.11 compatibility
+          - name: Pi 1.12 compatibility
             selected: true
-            graph: '{"@earendil-works/pi-agent-core":"1.11.0","@earendil-works/pi-ai":"1.11.0","@earendil-works/pi-codemode":"1.11.0","@earendil-works/pi-coding-agent":"1.11.0","@earendil-works/pi-mcp":"1.11.0","@earendil-works/pi-schema":"1.11.0","@earendil-works/pi-telemetry":"1.11.0","@earendil-works/pi-tui":"1.11.0"}'
+            graph: '{"@earendil-works/pi-agent-core":"1.12.0","@earendil-works/pi-ai":"1.12.0","@earendil-works/pi-codemode":"1.12.0","@earendil-works/pi-coding-agent":"1.12.0","@earendil-works/pi-mcp":"1.12.0","@earendil-works/pi-schema":"1.12.0","@earendil-works/pi-telemetry":"1.12.0","@earendil-works/pi-tui":"1.12.0"}'
     env:
       PI_GRAPH_EXPECTED: ${{ matrix.graph }}
     steps:

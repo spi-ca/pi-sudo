@@ -1900,7 +1900,7 @@ test("Pi 1.5 validates the registered TypeBox arguments without executing sudo",
 	expect(f.calls).toHaveLength(0);
 });
 
-test("only consent advertises permission blocking; terminal auth placeholder stays unmarked", async () => {
+test("consent advertises permission blocking and terminal auth advertises auth blocking", async () => {
 	for (const askpass of [undefined, "/trusted/private-helper-canary"]) {
 		const f = fixture({ askpass: () => askpass, resolveAskpass: value => value ?? "/trusted/helper" });
 		try {
@@ -1908,9 +1908,16 @@ test("only consent advertises permission blocking; terminal auth placeholder sta
 			expect(f.customOptions[0]).toEqual({ blocked: { kind: "permission", message: "Approve sudo access" } });
 			expect(JSON.stringify(f.customOptions)).not.toContain("private-helper-canary");
 			expect(f.customOptions).toHaveLength(askpass ? 1 : 2);
-			if (!askpass) expect(f.customOptions[1]).toBeUndefined();
+			if (!askpass) expect(f.customOptions[1]).toEqual({ blocked: { kind: "auth", message: "Waiting for authentication" } });
 		} finally { await f.shutdown(); }
 	}
+	const fake = fakeRun0();
+	const run0 = fixture({ run0: fake.open, approvalKeys: ["2"] });
+	try {
+		await run0.exec();
+		expect(run0.customOptions[0]).toEqual({ blocked: { kind: "permission", message: "Approve sudo access" } });
+		expect(run0.customOptions[1]).toEqual({ blocked: { kind: "auth", message: "Waiting for authentication" } });
+	} finally { await run0.shutdown(); }
 });
 
 function fakeRun0() {
