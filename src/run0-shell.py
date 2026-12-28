@@ -89,7 +89,7 @@ def prepare_auth(real_input, real_output, deadline):
                 continue
 
 
-def run(argv, mode, master, slave):
+def run(argv, mode, master, slave, prefer_terminal=False):
     # Real terminal descriptors are never inherited by run0. Only this bridge
     # sees authentication input, and neither auth stream uses the JSON channel.
     auth = mode == "auth"
@@ -113,7 +113,9 @@ def run(argv, mode, master, slave):
             prepare_auth(real_input, real_output, time.monotonic() + delay)
         check_control()
         child = subprocess.Popen(
-            argv,  # Let systemd choose the desktop or terminal agent.
+            # In a non-graphical Pi session, prefer this PTY's terminal agent
+            # (systemd 263+); otherwise let systemd choose the session agent.
+            argv, env={**os.environ, "SYSTEMD_POLKIT_AGENT_FALLBACK": "0"} if auth and prefer_terminal else None,
             stdin=slave if auth else subprocess.DEVNULL,
             stdout=slave if auth else subprocess.PIPE,
             stderr=slave if auth else subprocess.PIPE,
@@ -200,7 +202,8 @@ def main():
     try:
         for line in sys.stdin.buffer:
             request = json.loads(line)
-            code, timing = run(request["argv"], request["mode"], master, slave)
+            code, timing = run(request["argv"], request["mode"], master, slave,
+                               bool(request.get("preferTerminalAgent")))
             send(code=code, **timing)
     except Closed:
         # EOF during a request or Ctrl+C at the real terminal: do not reuse this PTY.

@@ -2,9 +2,22 @@ import { test, expect } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { preferTerminalAgent } from "../src/run0-process.ts";
 
 const helper = fileURLToPath(new URL("../src/run0-shell.py", import.meta.url));
 const linuxUser = process.platform === "linux" && process.getuid?.() !== 0;
+
+test("preferTerminalAgent forces the terminal agent only outside a graphical session", () => {
+	expect(preferTerminalAgent({ SSH_CONNECTION: "client 1 server 22" })).toBe(true);
+	expect(preferTerminalAgent({ SSH_TTY: "/dev/pts/3" })).toBe(true);
+	expect(preferTerminalAgent({})).toBe(true);
+	expect(preferTerminalAgent({ DISPLAY: "" })).toBe(true);
+	expect(preferTerminalAgent({ DISPLAY: ":0" })).toBe(false);
+	expect(preferTerminalAgent({ WAYLAND_DISPLAY: "wayland-1" })).toBe(false);
+	// SSH wins even when X11 forwarding provides DISPLAY: the session agent
+	// still belongs to the remote desktop, not to this terminal.
+	expect(preferTerminalAgent({ SSH_CONNECTION: "x", DISPLAY: ":0" })).toBe(true);
+});
 
 test.skipIf(!linuxUser)("run0 shell pins the same real controlling PTY, parent, UID and cgroup only until close", () => {
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
@@ -184,6 +197,28 @@ try {
 		expect(result.stdout).toContain("terminal-handoff-ok");
 	}, 12000,
 );
+
+test.skipIf(!linuxUser)("auth frame preferTerminalAgent forces SYSTEMD_POLKIT_AGENT_FALLBACK=0", () => {
+	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
+import fcntl, json, os, pty, subprocess, sys, tty
+master, slave = pty.openpty()
+master = fcntl.fcntl(master, fcntl.F_DUPFD_CLOEXEC, 10)
+tty.setraw(slave)
+os.dup2(slave, 3)
+os.dup2(slave, 4)
+with subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, pass_fds=(3,4),
+                      env={**os.environ, 'SYSTEMD_POLKIT_AGENT_FALLBACK': '1'}) as worker:
+    probe = "import os; assert os.environ['SYSTEMD_POLKIT_AGENT_FALLBACK'] == '0'"
+    frame = json.dumps(dict(argv=[sys.executable, '-c', probe], mode='auth', preferTerminalAgent=True))
+    worker.stdin.write(frame.encode() + b'\n')
+    worker.stdin.flush()
+    assert json.loads(worker.stdout.readline())['code'] == 0
+`, helper], { encoding: "utf8", timeout: 8000 });
+	expect(result.error).toBeUndefined();
+	expect(result.stderr).toBe("");
+	expect(result.status).toBe(0);
+}, 10000);
 
 test.skipIf(!linuxUser)("run0 preparation honors Ctrl+C with blocked output and at the dispatch boundary", () => {
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`

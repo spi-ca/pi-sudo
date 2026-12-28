@@ -738,8 +738,10 @@ export function run0Extension(
 
 	type RequestContext = Pick<ExtensionToolContext, "mode" | "hasUI" | "ui">;
 	function requireAvailable(ctx: RequestContext) {
-		if (closed || closing || pending || poisonError)
-			throw new Error("run0 is busy, cancelled or unavailable");
+		if (poisonError) throw new Error("run0 unavailable; restart Pi");
+		if (closed || closing) throw new Error("run0 unavailable; session closing");
+		if (pending)
+			throw new Error("run0 is busy with another sudo_exec or unlock request; retry serially after it finishes");
 		ensureHost();
 		if (ctx.mode !== "tui" || !ctx.hasUI || !hasTerminal())
 			throw new Error("run0 requires Pi TUI and real terminal input/output");
@@ -787,8 +789,10 @@ export function run0Extension(
 			}, cancel);
 			checkCancellation();
 			if (auth.timedOut) throw new Error("run0 -v interactive authentication timed out; command not run");
-			if (auth.code !== 0 || auth.cancelled)
-				throw new Error("run0 authentication cancelled or failed; command not run");
+			if (auth.cancelled || auth.code === null)
+				throw new Error("run0 authentication cancelled; command not run");
+			if (auth.code !== 0)
+				throw new Error(`run0 -v authentication failed (exit ${auth.code}); command not run`);
 			if (!remaining(window)) throw new Error("run0 session approval expired; request again");
 			await checkAuth(session, "post-auth");
 		};

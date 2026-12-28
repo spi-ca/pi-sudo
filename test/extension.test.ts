@@ -1923,6 +1923,7 @@ test("consent advertises permission blocking and terminal auth advertises auth b
 function fakeRun0() {
 	let valid = false;
 	let authOK = true;
+	let authCode: number | undefined;
 	let opens = 0;
 	let closes = 0;
 	const calls: Invocation[] = [];
@@ -1932,6 +1933,7 @@ function fakeRun0() {
 		get closes() { return closes; },
 		expire: () => { valid = false; },
 		cancelAuth: () => { authOK = false; valid = false; },
+		failAuth: () => { authOK = false; valid = false; authCode = 1; },
 		open: (): Run0Shell => {
 			opens++;
 			valid = false;
@@ -1942,7 +1944,7 @@ function fakeRun0() {
 					if (request.args[0] === "-k") { valid = false; return ok; }
 					if (request.interactive) {
 						valid = authOK;
-						return authOK ? ok : { ...ok, code: null, cancelled: true };
+						return authOK ? ok : authCode !== undefined ? { ...ok, code: authCode } : { ...ok, code: null, cancelled: true };
 					}
 					if (!valid) return { ...ok, code: 1 };
 					return request.captureDisplay ? { ...ok, stdout: "0\n" } : ok;
@@ -2012,10 +2014,19 @@ test("run0 auth cancellation closes the shell and never executes the target", as
 	const fake = fakeRun0();
 	fake.cancelAuth();
 	const f = fixture({ run0: fake.open, approvalKeys: ["2"] });
-	await expect(f.exec()).rejects.toThrow("authentication cancelled or failed");
+	await expect(f.exec()).rejects.toThrow("authentication cancelled; command not run");
 	expect(fake.calls.map(call => call.args)).toEqual([["-n", "-v"], ["-v"]]);
 	expect(fake.closes).toBe(1);
 	expect(f.events).toEqual(["confirm", "stop", "start"]);
+});
+
+test("run0 auth failure reports the exit code, distinct from cancellation", async () => {
+	const fake = fakeRun0();
+	fake.failAuth();
+	const f = fixture({ run0: fake.open, approvalKeys: ["2"] });
+	await expect(f.exec()).rejects.toThrow("authentication failed (exit 1); command not run");
+	expect(fake.calls.map(call => call.args)).toEqual([["-n", "-v"], ["-v"]]);
+	expect(fake.closes).toBe(1);
 });
 
 test("run0 serializes confirmation and fences approval on shutdown", async () => {
