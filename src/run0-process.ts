@@ -31,6 +31,16 @@ export interface Run0Shell {
 	close(): Promise<void>;
 }
 
+/**
+ * Prefer the PTY terminal polkit agent over any session (desktop) agent when
+ * Pi itself is not running in a graphical session: over SSH, or with no
+ * DISPLAY/WAYLAND_DISPLAY the desktop agent may be unreachable or on another
+ * seat, so its prompt can never be answered from this terminal.
+ */
+export function preferTerminalAgent(env: NodeJS.ProcessEnv = process.env): boolean {
+	return Boolean(env.SSH_CONNECTION || env.SSH_TTY) || !(env.DISPLAY || env.WAYLAND_DISPLAY);
+}
+
 export function openRun0Shell(): Run0Shell {
 	const run0 = "/usr/bin/run0";
 	const python = "/usr/bin/python3";
@@ -169,7 +179,8 @@ export function openRun0Shell(): Run0Shell {
 			if (invocation.signal?.aborted) abort();
 			else {
 				authInTerminal = mode === "auth";
-				input.write(JSON.stringify({ argv: [run0, ...args], mode }) + "\n");
+				input.write(JSON.stringify({ argv: [run0, ...args], mode,
+					...(mode === "auth" ? { preferTerminalAgent: preferTerminalAgent() } : {}) }) + "\n");
 			}
 		});
 	};
