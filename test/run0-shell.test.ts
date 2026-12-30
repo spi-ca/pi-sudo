@@ -225,9 +225,10 @@ test.skipIf(!linuxUser)("run0 preparation honors Ctrl+C with blocked output and 
 import os, runpy, sys, time
 bridge = runpy.run_path(sys.argv[1])
 delay = bridge['auth_delay']
-assert delay(None, 100, 100) == delay(99, 100, 100) == 0
-assert abs(delay(100.737676, 100, 100) - 0.747676) < 1e-8
-assert delay(105, 100, 100) == 1.1
+assert delay(None, 100, 100) == delay(97, 100, 100) == 0
+assert abs(delay(99, 100, 100) - 1.01) < 1e-8
+assert abs(delay(100.737676, 101, 100) - 1.747676) < 1e-8
+assert delay(105, 100, 100) == 2.1
 control, keep = os.pipe()
 os.dup2(control, 0)
 reader, writer = os.pipe()
