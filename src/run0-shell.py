@@ -53,8 +53,10 @@ def pty_threshold(slave):
 def auth_delay(threshold, uptime, ticks):
     if threshold is None:
         return 0.0
-    # Allow one tick for rounding; never chase clock jumps indefinitely.
-    return min(1.1, max(0.0, threshold + 1 / ticks - uptime))
+    # polkit compares devpts ctime and requester start in whole seconds
+    # against a cached boot epoch that can skew ctime by <1s, so allow a
+    # >2s margin; never chase clock jumps indefinitely.
+    return min(2.1, max(0.0, threshold + 2.0 + 1 / ticks - uptime))
 
 
 def start_time(pid):
