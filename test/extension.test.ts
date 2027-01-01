@@ -1989,13 +1989,16 @@ test("run0 Enter defaults to NO, and expiry or lock never carries approval forwa
 	const fake = fakeRun0();
 	const no = fixture({ run0: fake.open, approvalKeys: ["\r"] });
 	await expect(no.exec()).rejects.toThrow("declined");
-	expect(fake.opens).toBe(0);
+	// The shell is created before the dialog (so its PTY ages during it)
+	// and disposed again when approval is declined.
+	expect(fake.opens).toBe(1);
+	expect(fake.closes).toBe(1);
 	let approve = true;
 	const f = fixture({ run0: fake.open, confirm: async () => approve });
 	await f.exec();
 	await f.command("lock");
 	expect(fake.calls.at(-1)?.args).toEqual(["-k"]);
-	expect(fake.closes).toBe(1);
+	expect(fake.closes).toBe(2);
 	approve = false;
 	const afterLock = fake.calls.length;
 	await expect(f.exec()).rejects.toThrow("declined");
@@ -2007,7 +2010,7 @@ test("run0 Enter defaults to NO, and expiry or lock never carries approval forwa
 	approve = false;
 	await expect(f.exec()).rejects.toThrow("declined");
 	expect(fake.calls.slice(afterApproval).map(call => call.args)).toEqual([["-n", "-v"]]);
-	expect(fake.closes).toBe(2);
+	expect(fake.closes).toBe(5);
 });
 
 test("run0 auth cancellation closes the shell and never executes the target", async () => {
@@ -2039,7 +2042,9 @@ test("run0 serializes confirmation and fences approval on shutdown", async () =>
 	await f.shutdown();
 	approve(true);
 	expect(String(await cancelled)).toContain("cancelled");
-	expect(fake.opens).toBe(0);
+	// Created when the dialog opened, disposed by the shutdown fence.
+	expect(fake.opens).toBe(1);
+	expect(fake.closes).toBe(1);
 });
 
 test("run0 rejects non-TUI requests without opening a shell", async () => {
@@ -2124,7 +2129,8 @@ test("run0 session consent expires even when polkit remains authorized", async (
 		await f.shutdown();
 	}
 	expect(fake.calls.filter(x => x.captureDisplay)).toHaveLength(1);
-	expect(fake.closes).toBe(1);
+	// One close for the expired shell, one for the declined re-approval.
+	expect(fake.closes).toBe(2);
 });
 
 
@@ -2202,7 +2208,9 @@ test("run0 explicit unlock rejects invalid durations and is revoked by lock whil
 	await f.command("lock");
 	await unlocking;
 	expect(fake.calls).toHaveLength(0);
-	expect(fake.opens).toBe(0);
+	// The shell was created for the approval dialog, then revoked by lock.
+	expect(fake.opens).toBe(1);
+	expect(fake.closes).toBe(1);
 	await f.command("status");
 	expect(f.messages.at(-1)).toBe("run0 · Locked");
 	await f.shutdown();
@@ -2380,8 +2388,10 @@ test("run0 reauth revokes before prompting and fails closed on denial, expiry or
 		await f.command("unlock 1");
 		reauth = true;
 		await f.command("reauth");
-		expect(fake.opens).toBe(1);
-		expect(fake.closes).toBe(1);
+		// One shell per approval dialog (unlock, then reauth after dispose);
+		// host loss fails before the reauth dialog, so only the unlock shell existed.
+		expect(fake.opens).toBe(reason === "host" ? 1 : 2);
+		expect(fake.closes).toBe(reason === "host" ? 1 : 2);
 		await f.command("status");
 		expect(f.messages.at(-1)).toBe("run0 · Locked");
 		await f.shutdown();

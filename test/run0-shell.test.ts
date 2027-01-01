@@ -100,7 +100,7 @@ def read_tty(until, timeout=2):
 try:
     os.write(master, b'early\n')
     start()
-    read_tty(b'fixture prompt:', 3)
+    read_tty(b'fixture prompt:', 8)
     os.write(master, b'fake-input\n')
     assert b'tty-only:fake-input' in read_tty(b'tty-only:fake-input')
     frame = json.loads(worker.stdout.readline())
@@ -121,11 +121,11 @@ finally:
     if worker.poll() is None:
         worker.terminate()
         worker.wait(timeout=2)
-`, helper], { encoding: "utf8", timeout: 12000 });
+`, helper], { encoding: "utf8", timeout: 20000 });
 	expect(result.error).toBeUndefined();
 	expect(result.stderr).toBe("");
 	expect(result.status).toBe(0);
-}, 14000);
+}, 22000);
 
 test.skipIf(!linuxUser)("run0 shell drops a queued request if cancellation EOF is already observable", () => {
 	const result = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", String.raw`
@@ -160,17 +160,17 @@ with subprocess.Popen([sys.executable, '-I', '-B', sys.argv[1]], stdin=subproces
     worker.stdin.write(json.dumps(dict(argv=argv, mode='auth')).encode() + b'\n')
     worker.stdin.flush()
     while True:
-        assert select.select([master], [], [], 3)[0]
+        assert select.select([master], [], [], 8)[0]
         if b'x' in os.read(master, 4096):
             break
     # Leave the real terminal output unread and stop the bridge.
     worker.stdin.close()
     assert worker.wait(timeout=2) == 130 and worker.stdout.read() == b''
-`, helper], { encoding: "utf8", timeout: 11000 });
+`, helper], { encoding: "utf8", timeout: 20000 });
 	expect(result.error).toBeUndefined();
 	expect(result.stderr).toBe("");
 	expect(result.status).toBe(0);
-}, 13000);
+}, 22000);
 
 test.skipIf(!linuxUser || !existsSync("/usr/bin/run0") || !existsSync("/usr/bin/script"))(
 	"production transport maps stdin to a controlling terminal under Bun without password capture", () => {
@@ -225,10 +225,10 @@ test.skipIf(!linuxUser)("run0 preparation honors Ctrl+C with blocked output and 
 import os, runpy, sys, time
 bridge = runpy.run_path(sys.argv[1])
 delay = bridge['auth_delay']
-assert delay(None, 100, 100) == delay(97, 100, 100) == 0
-assert abs(delay(99, 100, 100) - 1.01) < 1e-8
-assert abs(delay(100.737676, 101, 100) - 1.747676) < 1e-8
-assert delay(105, 100, 100) == 2.1
+assert delay(10) == delay(5.0) == 0
+assert abs(delay(1.25) - 3.75) < 1e-8
+assert delay(0) == 5.0
+assert delay(-5) == 5.1
 control, keep = os.pipe()
 os.dup2(control, 0)
 reader, writer = os.pipe()

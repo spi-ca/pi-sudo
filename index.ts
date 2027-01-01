@@ -798,6 +798,9 @@ export function run0Extension(
 		};
 		const approve = async (minutes: number, explicit: boolean, details: string[] = [], previous?: Consent) => {
 			phase("approval");
+			// Create the shell before the dialog so its PTY ages while the
+			// user reads and approves; authentication then rarely waits.
+			shell ??= openShell();
 			const accepted = await approveDisclosure(ctx.ui, [
 				previous ? `Reauthenticate run0 for the remaining window (at most ${minutes} min; no extension)?` :
 					`Allow administrator commands via run0 for up to ${minutes} ${minutes === 1 ? "minute" : "minutes"}?`,
@@ -813,7 +816,7 @@ export function run0Extension(
 		const openApproved = async (window: Consent) => {
 			checkCancellation();
 			if (!remaining(window)) throw new Error("run0 session approval expired; request again");
-			const session = shell = openShell();
+			const session = shell = shell ?? openShell();
 			if (!await checkAuth(session)) await refreshAuth(session, window);
 			checkCancellation();
 			if (!remaining(window)) throw new Error("run0 session approval expired; request again");

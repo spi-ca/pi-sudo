@@ -50,13 +50,18 @@ def pty_threshold(slave):
         return None
 
 
-def auth_delay(threshold, uptime, ticks):
-    if threshold is None:
-        return 0.0
-    # polkit compares devpts ctime and requester start in whole seconds
-    # against a cached boot epoch that can skew ctime by <1s, so allow a
-    # >2s margin; never chase clock jumps indefinitely.
-    return min(2.1, max(0.0, threshold + 2.0 + 1 / ticks - uptime))
+pty_created = time.monotonic()
+
+
+def auth_delay(age):
+    # polkit compares devpts ctime (wall clock) with the requester's
+    # monotonic start in whole seconds against a cached boot epoch, so
+    # neither a tick nor a wall-clock margin is reliable when the wall
+    # clock steps. Guarantee the PTY is >5s old in monotonic terms (the
+    # fixed 5s wait that worked before the computed delay); the shell is
+    # created before the approval dialog, so this normally adds no wait
+    # at authentication time.
+    return min(5.1, max(0.0, 5.0 - age))
 
 
 def start_time(pid):
@@ -110,8 +115,7 @@ def run(argv, mode, master, slave, prefer_terminal=False):
             winsize = fcntl.ioctl(real_output, termios.TIOCGWINSZ, bytes(8))
             fcntl.ioctl(slave, termios.TIOCSWINSZ, winsize)
             termios.tcflush(slave, termios.TCIOFLUSH)
-            delay = auth_delay(pty_threshold(slave), time.clock_gettime(time.CLOCK_BOOTTIME),
-                               os.sysconf("SC_CLK_TCK"))
+            delay = auth_delay(time.monotonic() - pty_created)
             prepare_auth(real_input, real_output, time.monotonic() + delay)
         check_control()
         child = subprocess.Popen(
@@ -192,10 +196,12 @@ def run(argv, mode, master, slave, prefer_terminal=False):
 
 
 def main():
+    global pty_created
     if os.getuid() == 0 or os.geteuid() == 0:
         raise OSError("run0 shell must be unprivileged")
     os.setsid()
     master, slave = pty.openpty()
+    pty_created = time.monotonic()
     os.set_blocking(master, False)
     fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     attrs = termios.tcgetattr(slave)
