@@ -35,10 +35,14 @@ export interface Run0Shell {
  * Prefer the PTY terminal polkit agent over any session (desktop) agent when
  * Pi itself is not running in a graphical session: over SSH, or with no
  * DISPLAY/WAYLAND_DISPLAY the desktop agent may be unreachable or on another
- * seat, so its prompt can never be answered from this terminal.
+ * seat, so its prompt can never be answered from this terminal. A herdr Core
+ * pane (HC_TERMINAL_ID/HC_TERMINAL_SOCKET) is also the terminal in front of
+ * the user even when a graphical systemd user service inherited DISPLAY, so
+ * it wins over the desktop agent the same way SSH does.
  */
 export function preferTerminalAgent(env: NodeJS.ProcessEnv = process.env): boolean {
-	return Boolean(env.SSH_CONNECTION || env.SSH_TTY) || !(env.DISPLAY || env.WAYLAND_DISPLAY);
+	const inHerdrCorePane = Boolean(env.HC_TERMINAL_ID?.trim() || env.HC_TERMINAL_SOCKET?.trim());
+	return inHerdrCorePane || Boolean(env.SSH_CONNECTION || env.SSH_TTY) || !(env.DISPLAY || env.WAYLAND_DISPLAY);
 }
 
 export function openRun0Shell(): Run0Shell {

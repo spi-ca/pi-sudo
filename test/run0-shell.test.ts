@@ -17,6 +17,14 @@ test("preferTerminalAgent forces the terminal agent only outside a graphical ses
 	// SSH wins even when X11 forwarding provides DISPLAY: the session agent
 	// still belongs to the remote desktop, not to this terminal.
 	expect(preferTerminalAgent({ SSH_CONNECTION: "x", DISPLAY: ":0" })).toBe(true);
+	// A herdr Core pane is the terminal in front of the user even when a
+	// graphical systemd user service inherited DISPLAY into it.
+	expect(preferTerminalAgent({ DISPLAY: ":0", HC_TERMINAL_ID: "pane-1" })).toBe(true);
+	expect(preferTerminalAgent({ DISPLAY: ":0", HC_TERMINAL_SOCKET: "/tmp/herdr.sock" })).toBe(true);
+	expect(preferTerminalAgent({ WAYLAND_DISPLAY: "wayland-1", HC_TERMINAL_SOCKET: "/tmp/herdr.sock" })).toBe(true);
+	expect(preferTerminalAgent({ HC_TERMINAL_ID: "pane-1" })).toBe(true);
+	// Whitespace-only HC values do not identify a Core pane.
+	expect(preferTerminalAgent({ DISPLAY: ":0", HC_TERMINAL_ID: "  ", HC_TERMINAL_SOCKET: " " })).toBe(false);
 });
 
 test.skipIf(!linuxUser)("run0 shell pins the same real controlling PTY, parent, UID and cgroup only until close", () => {

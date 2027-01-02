@@ -1985,6 +1985,38 @@ test("run0 approval and auth cover different commands until the polkit cache exp
 	await next.shutdown();
 });
 
+test("run0 consent states where authentication happens from the terminal-agent decision", async () => {
+	const fake = fakeRun0();
+	const keys = ["SSH_CONNECTION", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"] as const;
+	const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+	const setEnv = (values: Partial<Record<(typeof keys)[number], string>>) => {
+		for (const key of keys) {
+			const value = values[key];
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
+	try {
+		// Graphical session without a herdr Core pane: the desktop/session
+		// agent will be selected, so the consent must not claim terminal auth.
+		setEnv({ DISPLAY: ":0" });
+		const desktop = fixture({ run0: fake.open, approvalKeys: ["2"] });
+		await desktop.exec();
+		expect(desktop.warnings[0]).toContain("Authenticate with the session (desktop) polkit agent");
+		expect(desktop.warnings[0]).not.toContain("Authenticate in this terminal");
+		await desktop.shutdown();
+		// A herdr Core pane wins over the inherited graphical session.
+		setEnv({ DISPLAY: ":0", HC_TERMINAL_ID: "pane-1" });
+		const core = fixture({ run0: fake.open, approvalKeys: ["2"] });
+		await core.exec();
+		expect(core.warnings[0]).toContain("Authenticate in this terminal");
+		expect(core.warnings[0]).not.toContain("session (desktop) polkit agent");
+		await core.shutdown();
+	} finally {
+		setEnv(saved);
+	}
+});
+
 test("run0 Enter defaults to NO, and expiry or lock never carries approval forward", async () => {
 	const fake = fakeRun0();
 	const no = fixture({ run0: fake.open, approvalKeys: ["\r"] });
