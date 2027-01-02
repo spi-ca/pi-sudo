@@ -12,7 +12,7 @@ import { trustedAskpass } from "./src/askpass.js";
 import { boundedError, boundedText, formatOutcome } from "./src/output.js";
 import { runProcess, selectBackendFamily, sudoBackend, type Outcome, type Runner, type SudoBackend } from "./src/process.js";
 import { approvalClock, approvalDeadline, approvalRemainingMs, SudoAccess, validateExec, validMinutes, type ApprovalDeadline, type Clock, type ReauthTicket } from "./src/sudo.js";
-import { openRun0Shell, type Run0Shell } from "./src/run0-process.js";
+import { openRun0Shell, preferTerminalAgent, type Run0Shell } from "./src/run0-process.js";
 import { createCallRenderer, renderResult, safeText, type CallClock } from "./src/render.js";
 
 const approvalWarnings = [
@@ -804,6 +804,7 @@ export function run0Extension(
 			const accepted = await approveDisclosure(ctx.ui, [
 				previous ? `Reauthenticate run0 for the remaining window (at most ${minutes} min; no extension)?` :
 					`Allow administrator commands via run0 for up to ${minutes} ${minutes === 1 ? "minute" : "minutes"}?`,
+				preferTerminalAgent() ? "Authenticate in this terminal" : "Authenticate with the session (desktop) polkit agent",
 				"The model can run other admin commands without asking again.",
 				...(explicit ? ["Polkit may ask you to authenticate again before the window ends."] : []),
 				...details,
